@@ -6,7 +6,7 @@
 #   - k3s 模块（来自 Steve0723/k3s-install-script）
 #   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 运行（脚本约 130KB，超过 Linux 单参数上限约 128KB，
+# 运行（脚本约 140KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
 #   curl -fsSL <raw-url>/install.sh -o install.sh
 #   sudo bash install.sh
@@ -15,7 +15,7 @@
 #   1. 编写模块函数，统一使用模块前缀（如 xx_xxx），避免与现有函数重名；
 #   2. 编写模块入口函数 xx_menu，提供自己的子菜单，"0) 返回主菜单"；
 #   3. 在“模块注册”区域调用 register_module <id> <显示名> <入口函数>。
-#   注意：脚本持续增长，接近 128KB 时请改用下载后执行的方式。
+#   注意：脚本已超过 128KB，必须使用「下载到文件再执行」的方式，不要改回 bash -c "$(curl ...)"。
 #
 set -Eeuo pipefail
 
@@ -121,7 +121,7 @@ register_module() {
 # 模块：EasyTier
 # ====================================================================
 
-ET_MODULE_VERSION="1.3.1"
+ET_MODULE_VERSION="1.4.0"
 
 ET_REPO="EasyTier/EasyTier"
 GITHUB_API_BASE="${GITHUB_API_BASE:-https://api.github.com}"
@@ -733,7 +733,9 @@ et_run_client() {
         printf '\n接入控制台说明：\n'
         printf '  - 用户名必须与控制台中注册的账号完全一致\n'
         printf '  - 请勿使用默认的 admin / user 账户，否则节点会被任意登录者管理\n'
-        printf '  - 接入后网络参数（网络名称/密钥/IP/对等节点）由控制台下发\n\n'
+        printf '  - 接入后网络参数（网络名称/密钥/IP/对等节点）由控制台下发\n'
+        printf '  - 服务端防火墙/安全组必须放行配置下发端口，且协议与端口要和下面填写的一致，\n'
+        printf '    否则节点会一直拿不到配置（easytier-cli node 提示 no running instances found）\n\n'
 
         console_host="$(et_prompt_value "控制台地址（域名或 IP）" host)"
         console_port="$(et_prompt_value "配置下发端口" port "${console_port}")"
@@ -771,6 +773,7 @@ et_run_client() {
 
         log "EasyTier ${version} 安装完成"
         log "请在控制台用 ${console_username} 登录，确认节点已出现后再下发网络配置"
+        log "请确认服务端防火墙/安全组已放行 ${console_protocol} 端口 ${console_port}，否则节点拿不到配置"
         log "查看状态：systemctl status ${ET_SERVICE_NAME}"
         log "查看节点：easytier-cli node"
         return 0
@@ -959,6 +962,8 @@ et_run_server() {
         else
             log "请确保防火墙已放行 TCP ${web_api_port} 和 TCP ${web_config_port}"
         fi
+        log "注意：配置下发端口需能被节点直连，Nginx 反代不会转发 UDP"
+        log "      节点端若提示 no running instances found，通常是这里未放行或协议填错"
     fi
 }
 
@@ -1094,8 +1099,162 @@ et_uninstall_server() {
     log "EasyTier 服务端卸载完成"
 }
 
+# 提取版本号中的 x.y.z 部分，便于比较。
+# easytier-core --version 的输出形如 "easytier-core 2.6.4-<commit>-<date>"，可能带后缀。
+et_norm_version() {
+    local value="$1"
+
+    value="$(trim "${value}")"
+    value="${value##* }"
+    value="${value#v}"
+    value="${value%%-*}"
+    value="${value%%~*}"
+    printf '%s' "${value}"
+}
+
+# 读取本机客户端版本（原始输出），失败返回非 0
+et_client_version() {
+    local binary="${ET_BIN_DIR}/easytier-core"
+    local raw=""
+
+    [[ -x "${binary}" ]] || return 1
+
+    raw="$("${binary}" --version 2>/dev/null)" || return 1
+    raw="${raw%%$'\n'*}"
+    raw="$(trim "${raw}")"
+    [[ -n ${raw} ]] || return 1
+
+    printf '%s' "${raw}"
+}
+
+# 读取服务端容器内版本（原始输出），失败返回非 0
+et_server_version() {
+    local raw=""
+
+    command -v docker >/dev/null 2>&1 || return 1
+    docker inspect "${ET_CONTAINER_NAME}" >/dev/null 2>&1 || return 1
+
+    raw="$(docker exec "${ET_CONTAINER_NAME}" easytier-core --version 2>/dev/null)" || return 1
+    raw="${raw%%$'\n'*}"
+    raw="$(trim "${raw}")"
+    [[ -n ${raw} ]] || return 1
+
+    printf '%s' "${raw}"
+}
+
+# 升级客户端：只替换二进制文件，不改动 systemd 服务文件（CLI 组网与控制台接入都适用）
+et_upgrade_client() {
+    local current_raw="未知"
+    local current=""
+    local raw=""
+    local latest=""
+    local arch=""
+    local confirm=""
+
+    if ! et_client_installed; then
+        log "未检测到 EasyTier 客户端，请先安装"
+        return 0
+    fi
+
+    et_check_client_prerequisites
+
+    latest="$(et_get_latest_tag)"
+    arch="$(et_get_arch)"
+
+    if raw="$(et_client_version)"; then
+        current_raw="${raw}"
+        current="$(et_norm_version "${raw}")"
+    fi
+
+    printf '\n客户端升级信息：\n'
+    printf '  当前版本：%s\n' "${current_raw}"
+    printf '  目标版本：%s\n' "${latest}"
+    printf '  架构：    %s\n' "${arch}"
+    printf '  说明：    只替换二进制文件，不改动 %s\n\n' "${ET_SERVICE_FILE}"
+
+    if [[ -n ${current} && ${current} == "$(et_norm_version "${latest}")" ]]; then
+        log "客户端已是最新版本，无需升级"
+        return 0
+    fi
+
+    read -r -p "确认升级 EasyTier 客户端？[y/N] " confirm || die "读取输入失败"
+    if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
+        log "已取消升级"
+        return 0
+    fi
+
+    if systemctl is-active --quiet "${ET_SERVICE_NAME}.service"; then
+        log "停止正在运行的 EasyTier 服务"
+        systemctl stop "${ET_SERVICE_NAME}.service"
+    fi
+
+    # 放在子 shell 中执行：安装失败时只退出子 shell，便于恢复服务后再报错
+    if ! ( et_install_binaries "${latest}" "${arch}" ); then
+        warn "升级失败，尝试恢复原服务"
+        systemctl start "${ET_SERVICE_NAME}.service" || true
+        die "EasyTier 客户端升级失败，请检查网络后重试"
+    fi
+
+    if [[ -f "${ET_SERVICE_FILE}" ]]; then
+        log "重启 EasyTier 服务"
+        systemctl daemon-reload
+        systemctl restart "${ET_SERVICE_NAME}.service"
+    else
+        warn "未找到 ${ET_SERVICE_FILE}，仅替换了二进制文件，请手动启动客户端"
+    fi
+
+    log "EasyTier 客户端已升级到 ${latest}"
+    log "查看状态：systemctl status ${ET_SERVICE_NAME}"
+    log "查看节点：easytier-cli node"
+    log "如需回退：EASYTIER_VERSION=vX.Y.Z bash ${SCRIPT_NAME} 后重新安装客户端"
+}
+
+# 升级服务端：拉取最新镜像并重建容器，数据目录保持不变
+et_upgrade_server() {
+    local current_raw="未知"
+    local raw=""
+    local confirm=""
+
+    if ! et_server_installed; then
+        log "未检测到 EasyTier 服务端，请先安装"
+        return 0
+    fi
+
+    et_check_server_prerequisites
+
+    if raw="$(et_server_version)"; then
+        current_raw="${raw}"
+    fi
+
+    printf '\n服务端升级信息：\n'
+    printf '  当前版本：%s\n' "${current_raw}"
+    printf '  目标版本：镜像 easytier/easytier:latest（Compose 中固定使用 latest）\n'
+    printf '  Compose： %s\n' "${ET_COMPOSE_FILE}"
+    printf '  说明：    只拉取最新镜像并重建容器，%s 与 %s 中的数据保留\n\n' \
+        "${ET_DATA_DIR}" "${ET_WEB_DATA_DIR}"
+
+    read -r -p "确认升级 EasyTier 服务端？[y/N] " confirm || die "读取输入失败"
+    if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
+        log "已取消升级"
+        return 0
+    fi
+
+    log "拉取最新镜像"
+    "${ET_COMPOSE_CMD[@]}" -f "${ET_COMPOSE_FILE}" pull
+
+    log "重建并启动容器"
+    "${ET_COMPOSE_CMD[@]}" -f "${ET_COMPOSE_FILE}" up -d --remove-orphans
+
+    log "EasyTier 服务端升级完成"
+    log "查看容器：docker ps"
+    log "查看日志：${ET_COMPOSE_CMD[*]} -f ${ET_COMPOSE_FILE} logs -f easytier"
+    log "提示：Compose 中启用了 Watchtower，镜像有新版本时也会自动更新"
+}
+
 et_status_client() {
     local cli_bin="${ET_BIN_DIR}/easytier-cli"
+    local node_output=""
+    local node_rc=0
 
     if ! et_client_installed; then
         log "未检测到 EasyTier 客户端安装"
@@ -1111,12 +1270,35 @@ et_status_client() {
 
     systemctl status --no-pager --lines=0 "${ET_SERVICE_NAME}.service" || true
 
-    if [[ -x "${cli_bin}" ]]; then
-        printf '\n节点信息：\n'
-        "${cli_bin}" node || log "无法获取节点信息，请检查客户端是否正常运行"
-    else
+    if [[ ! -x "${cli_bin}" ]]; then
         log "未找到 easytier-cli，无法查看节点信息"
+        return 0
     fi
+
+    printf '\n节点信息：\n'
+    node_output="$("${cli_bin}" node 2>&1)" || node_rc=$?
+    if [[ -n ${node_output} ]]; then
+        printf '%s\n' "${node_output}"
+    fi
+
+    if [[ ${node_rc} -eq 0 ]]; then
+        return 0
+    fi
+
+    if [[ ${node_output} == *"no running instances found"* ]]; then
+        warn "easytier-core 进程正常，但当前没有任何运行中的网络实例"
+        log "常见原因："
+        log "  1) 客户端连不上配置服务器（服务端防火墙/安全组未放行配置下发端口，或协议与端口不一致）"
+        log "  2) 控制台中不存在该用户名（配置服务器 URL 路径即 token，服务端默认不自动创建用户）"
+        log "  3) 控制台尚未给该设备下发网络配置"
+        log "排查日志：journalctl -u ${ET_SERVICE_NAME} -n 60 --no-pager"
+        log "  failed to connect to config server; retrying → 网络 / 防火墙 / 协议"
+        log "  config-server heartbeat failed            → 控制台用户名不存在"
+        return 0
+    fi
+
+    warn "无法获取节点信息"
+    log "排查日志：journalctl -u ${ET_SERVICE_NAME} -n 60 --no-pager"
 }
 
 et_status_server() {
@@ -1268,6 +1450,37 @@ et_clean_default_accounts() {
     log "建议同时在 compose 的 command 中加入 --disable-registration，防止他人注册"
 }
 
+et_upgrade_menu() {
+    local choice=""
+
+    while true; do
+        printf '\n%s\n' "================ 升级 EasyTier ================"
+        printf '%s\n' " 1) 升级客户端（替换二进制，保留现有配置）"
+        printf '%s\n' " 2) 升级服务端（拉取最新镜像并重建容器）"
+        printf '%s\n' " 0) 返回上级菜单"
+        printf '%s\n' "==============================================="
+
+        IFS= read -r -p "请选择 [0-2]：" choice || die "读取输入失败"
+
+        case "${choice}" in
+            1)
+                et_upgrade_client
+                return 0
+                ;;
+            2)
+                et_upgrade_server
+                return 0
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                printf '请输入 0、1 或 2。\n' >&2
+                ;;
+        esac
+    done
+}
+
 et_config_menu() {
     local choice=""
 
@@ -1384,10 +1597,11 @@ et_menu() {
         printf '%s\n' " 4) 查看状态"
         printf '%s\n' " 5) 卸载"
         printf '%s\n' " 6) 清理 Web 控制台默认账户（admin / user）"
+        printf '%s\n' " 7) 升级"
         printf '%s\n' " 0) 返回主菜单"
         printf '%s\n' "=============================================="
 
-        IFS= read -r -p "请选择操作 [0-6]：" choice || die "读取输入失败"
+        IFS= read -r -p "请选择操作 [0-7]：" choice || die "读取输入失败"
 
         case "${choice}" in
             1)
@@ -1410,11 +1624,14 @@ et_menu() {
             6)
                 et_clean_default_accounts
                 ;;
+            7)
+                et_upgrade_menu
+                ;;
             0)
                 return 0
                 ;;
             *)
-                printf '请输入 0、1、2、3、4、5 或 6。\n' >&2
+                printf '请输入 0、1、2、3、4、5、6 或 7。\n' >&2
                 ;;
         esac
     done

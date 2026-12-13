@@ -9,7 +9,7 @@
 
 ## 一键安装
 
-脚本约 130KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
+脚本约 140KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
@@ -62,6 +62,7 @@ sudo bash install.sh --version
 - `4` 查看状态
 - `5` 卸载
 - `6` 清理 Web 控制台默认账户（admin / user）
+- `7` 升级
 - `0` 返回主菜单
 
 ### 客户端
@@ -200,6 +201,7 @@ API 访问地址（完整 URL，可留空）[http://203.0.113.10:11211]：https:
 注意：
 
 - **配置下发端口不要走 Nginx 反代**。`22020` 是 `easytier-core` 接入用的（默认 UDP），Nginx 只代理 `11211` 即可；配置下发地址填服务器真实 IP 或能解析到本机的域名。
+- **防火墙 / 安全组必须放行配置下发端口**。节点端 `easytier-cli node` 报 `no running instances found` 时，最常见的原因就是服务端没放行 `22020`（默认 UDP）。检查方式：服务端执行 `sudo ss -lunp | grep 22020`——Compose 用的是 `network_mode: host`，`docker ps` 里看不到端口映射，只能用 `ss` 确认。
 - 如果 `11211` 已被 Nginx 独占且不想暴露公网，可在防火墙上只放行 Nginx 的 443。
 - 建议给控制台套 HTTPS，因为登录态和配置都在里面。
 
@@ -288,14 +290,30 @@ sudo env \
 
 菜单选择 `4`，再选择客户端或服务端。客户端显示 systemd 状态和节点信息；服务端显示容器状态、easytier 日志，以及启用 Web 控制台时的 web 日志。
 
+客户端状态里，如果 `easytier-cli node` 返回 `no running instances found`，脚本会明确提示「core 进程正常，但没有任何运行中的网络实例」并列出三类常见原因（连不上配置服务器 / 控制台用户名不存在 / 控制台未下发网络配置），同时给出 `journalctl -u easytier -n 60 --no-pager` 排查命令。
+
 手动查看：
 
 ```bash
 systemctl status easytier
 easytier-cli node
+journalctl -u easytier -n 60 --no-pager
 docker compose -f /opt/easytier/docker-compose.yml ps
 docker compose -f /opt/easytier/docker-compose.yml logs -f easytier
 docker compose -f /opt/easytier/docker-compose.yml logs -f easytier-web
+```
+
+### 升级
+
+菜单选择 `7`，再选择客户端或服务端。
+
+- **客户端**：读取本机 `easytier-core --version` 与 GitHub 最新版本比对，版本一致时直接提示无需升级；确认后停止服务、替换 `/usr/bin` 下的二进制并重启服务。**不改动 systemd 服务文件**，CLI 组网与控制台接入两种模式都适用。安装失败时会尝试把原服务拉起来再报错。
+- **服务端**：Compose 中固定使用 `easytier/easytier:latest`，升级即 `pull` 最新镜像后 `up -d --remove-orphans` 重建容器；`/etc/easytier` 与 `/opt/easytier-web` 中的数据保留。
+
+回退客户端版本：
+
+```bash
+sudo env EASYTIER_VERSION=v2.6.4 bash install.sh   # 重新走一遍客户端安装
 ```
 
 ### 卸载
@@ -417,7 +435,7 @@ register_module "xxx" "显示名称" xx_menu
 
 主菜单会自动多出这一项，无需改动菜单代码。
 
-**体积提醒**：脚本目前约 130KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
+**体积提醒**：脚本目前约 140KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
 
 ## 目录结构
 
