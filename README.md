@@ -94,19 +94,76 @@ sudo bash install.sh --version
 
 | 项 | 默认值 | 说明 |
 | --- | --- | --- |
-| 访问地址 | 自动探测公网 IP | 域名或 IP，浏览器访问用，会写入 `--api-host` |
-| Web/API 端口 | `11211` | `--api-server-port` |
+| Web/API 监听端口 | `11211` | `--api-server-port`，容器实际监听端口 |
+| API 访问地址 | `http://<探测到的公网IP>:11211` | `--api-host`，**完整 URL，可留空** |
+| 配置下发地址 | 自动探测公网 IP | 域名或 IP，`easytier-core` 接入用 |
 | 配置下发端口 | `22020` | `--config-server-port` |
 | 配置下发协议 | `udp` | `--config-server-protocol`，支持 `tcp`/`udp`/`ws` |
 
-安装完成后：
+#### `--api-host` 是什么
 
-- 打开 `http://<访问地址>:<Web/API 端口>` 即可进入控制台
+EasyTier Web 控制台是前后端分离的：前端页面和 API 后端默认监听同一端口，但前端必须知道一个**浏览器能访问到的 API 地址**才能发请求。`--api-host` 就是告诉前端「后端在哪」。
+
+- 填写时：前端自动使用该地址，直接可用。
+- 留空时：脚本不写该参数，需要在控制台页面手动指定 API 后端地址。
+- 填错时：典型症状是**注册页验证码加载不出来**。
+
+所以用 Nginx 反代时不是「不填」，而是**填成反代对外的完整 URL**（如 `https://easytier.example.com`），而不是内网 `IP:端口`。
+
+#### 用 Nginx 反向代理
+
+反代场景下 API 访问地址填 Nginx 对外的 URL，Web/API 监听端口保持 `11211`（Nginx 转发到这个端口）。
+
+```nginx
+server {
+    listen 443 ssl http2;
+    server_name easytier.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/easytier.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/easytier.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:11211;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # WebSocket 支持（控制台可能用到）
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection "upgrade";
+
+        proxy_read_timeout 300s;
+    }
+}
+```
+
+对应脚本输入：
+
+```
+Web/API 监听端口 [11211]：
+API 访问地址（完整 URL，可留空）[http://203.0.113.10:11211]：https://easytier.example.com
+配置下发地址（easytier-core 接入用，域名或 IP）[203.0.113.10]：203.0.113.10
+配置下发端口 [22020]：
+配置下发协议（tcp/udp/ws）[udp]：
+```
+
+注意：
+
+- **配置下发端口不要走 Nginx 反代**。`22020` 是 `easytier-core` 接入用的（默认 UDP），Nginx 只代理 `11211` 即可；配置下发地址填服务器真实 IP 或能解析到本机的域名。
+- 如果 `11211` 已被 Nginx 独占且不想暴露公网，可在防火墙上只放行 Nginx 的 443。
+- 建议给控制台套 HTTPS，因为登录态和配置都在里面。
+
+#### 安装完成后
+
+- 打开 API 访问地址即可进入控制台
 - 首次访问先注册账号；控制台内置 `admin`/`admin` 与 `user`/`user`，**请立即修改密码**
 - 节点接入自建控制台：
 
 ```bash
-easytier-core -w udp://<访问地址>:22020/<控制台用户名>
+easytier-core -w udp://<配置下发地址>:22020/<控制台用户名>
 ```
 
 Web 控制台数据（账号、数据库 `et.db`）保存在 `/opt/easytier-web`，卸载服务端时会单独询问是否删除。

@@ -250,9 +250,14 @@ et_valid_port() {
     return 0
 }
 
-# 域名或 IP（IPv4/IPv6 字面量），用于生成 Web 控制台访问地址
+# 域名或 IP（IPv4/IPv6 字面量），用于配置下发地址
 et_valid_host() {
     [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9._:-]*[A-Za-z0-9])?$ ]]
+}
+
+# 完整 URL（http/https，可带端口与路径），用于 --api-host
+et_valid_url() {
+    [[ $1 =~ ^https?://[A-Za-z0-9]([A-Za-z0-9._:-]*[A-Za-z0-9])?(/[^[:space:]\"\'\\]*)?$ ]]
 }
 
 et_valid_web_protocol() {
@@ -286,13 +291,28 @@ et_prompt_value() {
     local value=""
 
     while true; do
-        if [[ -n ${default} ]]; then
+        if [[ ${kind} == "url_optional" ]]; then
+            # 不显示为默认值，避免误以为回车即采用
+            if [[ -n ${default} ]]; then
+                printf '%s（直接回车=留空；参考：%s）：' "${label}" "${default}" >&2
+            else
+                printf '%s（直接回车=留空）：' "${label}" >&2
+            fi
+        elif [[ -n ${default} ]]; then
             printf '%s [%s]：' "${label}" "${default}" >&2
         else
             printf '%s：' "${label}" >&2
         fi
         IFS= read -r value || die "读取输入失败"
         value="$(trim "${value}")"
+
+        # url_optional：直接回车表示留空，不套用默认值
+        # （留空 = 不写 --api-host，由用户在控制台页面手动指定）
+        if [[ ${kind} == "url_optional" && -z ${value} ]]; then
+            printf '\n'
+            return
+        fi
+
         [[ -n ${value} ]] || value="${default}"
 
         if [[ -z ${value} ]]; then
@@ -328,6 +348,12 @@ et_prompt_value() {
             host)
                 if ! et_valid_host "${value}"; then
                     printf '请输入域名或 IP 地址，例如 example.com 或 203.0.113.10。\n' >&2
+                    continue
+                fi
+                ;;
+            url|url_optional)
+                if ! et_valid_url "${value}"; then
+                    printf '请输入完整 URL，例如 https://easytier.example.com 或 http://203.0.113.10:11211。\n' >&2
                     continue
                 fi
                 ;;
@@ -555,8 +581,15 @@ EOF
     command:
       - "--api-server-port"
       - "${web_api_port}"
+EOF
+        # 留空则不写 --api-host，前端需手动指定 API 后端地址
+        if [[ -n ${web_api_url} ]]; then
+            cat >>"${tmp_file}" <<EOF
       - "--api-host"
       - "${web_api_url}"
+EOF
+        fi
+        cat >>"${tmp_file}" <<EOF
       - "--config-server-port"
       - "${web_config_port}"
       - "--config-server-protocol"
@@ -685,12 +718,13 @@ et_run_server() {
     local network_name=""
     local network_secret=""
     local web_enabled="n"
-    local web_host=""
     local web_api_url=""
     local web_api_port="${ET_WEB_API_PORT}"
+    local web_config_host=""
     local web_config_port="${ET_WEB_CONFIG_PORT}"
     local web_config_protocol="${ET_WEB_CONFIG_PROTOCOL}"
     local detected_host=""
+    local api_url_default=""
 
     log "开始安装 EasyTier 服务端"
 
@@ -710,11 +744,24 @@ et_run_server() {
 
     if [[ ${web_enabled} == "y" ]]; then
         detected_host="$(et_detect_public_host)"
-        web_host="$(et_prompt_value "Web 控制台访问地址（域名或 IP，浏览器访问用）" host "${detected_host}")"
-        web_api_port="$(et_prompt_value "Web/API 端口" port "${web_api_port}")"
-        web_config_port="$(et_prompt_value "配置下发端口（easytier-core 接入用）" port "${web_config_port}")"
+
+        printf '\nWeb 控制台地址说明：\n'
+        printf '  --api-host 告诉前端「API 后端在哪」，必须是浏览器能访问的完整 URL。\n'
+        printf '  用 Nginx 反代时填反代地址，例如 https://easytier.example.com；\n'
+        printf '  直接用 IP 访问时填 http://<公网IP>:<端口>；\n'
+        printf '  留空则不写该参数，需要在控制台页面手动指定 API 后端地址。\n\n'
+
+        web_api_port="$(et_prompt_value "Web/API 监听端口" port "${web_api_port}")"
+        if [[ -n ${detected_host} ]]; then
+            api_url_default="http://${detected_host}:${web_api_port}"
+        else
+            api_url_default=""
+        fi
+        web_api_url="$(et_prompt_value "API 访问地址（完整 URL，可留空）" url_optional "${api_url_default}")"
+
+        web_config_host="$(et_prompt_value "配置下发地址（easytier-core 接入用，域名或 IP）" host "${detected_host}")"
+        web_config_port="$(et_prompt_value "配置下发端口" port "${web_config_port}")"
         web_config_protocol="$(et_prompt_value "配置下发协议（tcp/udp/ws）" protocol "${web_config_protocol}")"
-        web_api_url="http://${web_host}:${web_api_port}"
     fi
 
     printf '\n即将写入以下配置：\n'
@@ -724,9 +771,14 @@ et_run_server() {
     printf '  Network secret: %s\n' "${network_secret}"
     printf '  Compose file:   %s\n' "${ET_COMPOSE_FILE}"
     if [[ ${web_enabled} == "y" ]]; then
-        printf '  Web 控制台:     %s\n' "${web_api_url}"
+        if [[ -n ${web_api_url} ]]; then
+            printf '  API 访问地址:   %s\n' "${web_api_url}"
+        else
+            printf '  API 访问地址:   未设置（需在控制台页面手动指定）\n'
+        fi
+        printf '  Web/API 端口:   %s\n' "${web_api_port}"
         printf '  配置下发:       %s://%s:%s\n' \
-            "${web_config_protocol}" "${web_host}" "${web_config_port}"
+            "${web_config_protocol}" "${web_config_host}" "${web_config_port}"
         printf '  Web 数据目录:   %s\n' "${ET_WEB_DATA_DIR}"
     else
         printf '  Web 控制台:     未启用\n'
@@ -767,9 +819,13 @@ et_run_server() {
     log "请确保防火墙已放行 TCP/UDP 11010 和 TCP 11011"
 
     if [[ ${web_enabled} == "y" ]]; then
-        log "Web 控制台：${web_api_url}"
+        if [[ -n ${web_api_url} ]]; then
+            log "Web 控制台：${web_api_url}"
+        else
+            log "Web 控制台：未设置 API 地址，打开页面后需手动指定 API 后端地址"
+        fi
         log "首次访问请先注册账号；控制台内置 admin/admin 与 user/user 账户，请立即修改密码"
-        log "节点接入控制台：easytier-core -w ${web_config_protocol}://${web_host}:${web_config_port}/<控制台用户名>"
+        log "节点接入控制台：easytier-core -w ${web_config_protocol}://${web_config_host}:${web_config_port}/<控制台用户名>"
         log "Web 控制台日志：${ET_COMPOSE_CMD[*]} -f ${ET_COMPOSE_FILE} logs -f ${ET_WEB_SERVICE_NAME}"
         if [[ ${web_config_protocol} == "udp" ]]; then
             log "请确保防火墙已放行 TCP ${web_api_port} 和 UDP ${web_config_port}"
