@@ -8,19 +8,19 @@
 ## 一键安装
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh)"
 ```
 
 没有 `curl` 时：
 
 ```bash
-sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh)"
+sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh)"
 ```
 
 也可以先下载再运行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh -o install.sh
+curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
 sudo bash install.sh
 ```
 
