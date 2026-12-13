@@ -56,6 +56,7 @@ sudo bash install.sh --version
 - `3` 修改配置
 - `4` 查看状态
 - `5` 卸载
+- `6` 清理 Web 控制台默认账户（admin / user）
 - `0` 返回主菜单
 
 ### 客户端
@@ -218,6 +219,31 @@ easytier-core -w udp://<配置下发地址>:22020/<控制台用户名>
 ```yaml
       - "--disable-registration"
 ```
+
+#### 删除默认账户 admin / user
+
+控制台内置 `admin`/`admin` 与 `user`/`user` 两个硬编码弱口令账户（写死在数据库初始化脚本里，公开可查）。**官方没有提供删除或禁用功能**——`--disable-registration` 只挡新注册，对已存在账户无效。
+
+脚本提供了菜单项：**EasyTier → `6) 清理 Web 控制台默认账户`**，执行流程：
+
+1. 检查服务端与 Web 控制台是否已部署，数据库是否存在
+2. 缺 `sqlite3` 时自动安装
+3. 列出当前所有账户，并统计默认账户与自有账号数量
+4. **若无自有账号**，要求输入 `yes` 二次确认（避免删完无法登录）
+5. 备份数据库到 `et.db.bak.<时间戳>`（含 `-wal` / `-shm`）
+6. 停止 `easytier-web` 容器
+7. 删除 `users_groups` 关联与 `users` 记录
+8. 重新启动容器并校验结果
+
+**务必先注册自己的账号并确认能登录，再执行清理。** 误删可用备份恢复：
+
+```bash
+sudo docker compose -f /opt/easytier/docker-compose.yml stop easytier-web
+sudo cp /opt/easytier-web/et.db.bak.<时间戳> /opt/easytier-web/et.db
+sudo docker compose -f /opt/easytier/docker-compose.yml start easytier-web
+```
+
+注意：数据库文件 `/opt/easytier-web/et.db` 一旦被删除（例如重装时清空数据目录），初始化脚本会把 `admin` / `user` 重新插回来，需要再次清理。
 
 Web 控制台数据（账号、数据库 `et.db`）保存在 `/opt/easytier-web`，卸载服务端时会单独询问是否删除。
 

@@ -1142,10 +1142,125 @@ et_status_server() {
     printf '\nEasyTier 服务端最近日志：\n'
     "${compose_cmd[@]}" -f "${ET_COMPOSE_FILE}" logs --tail=20 easytier || true
 
-    if grep -q "^  ${ET_WEB_SERVICE_NAME}:" "${ET_COMPOSE_FILE}" 2>/dev/null; then
+    if grep -qE "^[[:space:]]+${ET_WEB_SERVICE_NAME}:" "${ET_COMPOSE_FILE}" 2>/dev/null; then
         printf '\nWeb 控制台最近日志：\n'
         "${compose_cmd[@]}" -f "${ET_COMPOSE_FILE}" logs --tail=20 "${ET_WEB_SERVICE_NAME}" || true
     fi
+}
+
+# 删除 Web 控制台内置的 admin / user 默认账户。
+# 官方未提供删除功能（--disable-registration 只挡新注册），只能直接操作 SQLite。
+et_clean_default_accounts() {
+    local db_file="${ET_WEB_DATA_DIR}/et.db"
+    local backup_file=""
+    local confirm=""
+    local remaining=0
+    local default_count=0
+    local -a compose_cmd=()
+
+    if ! et_server_installed; then
+        log "未检测到 EasyTier 服务端安装"
+        return 0
+    fi
+
+    if ! grep -qE "^[[:space:]]+${ET_WEB_SERVICE_NAME}:" "${ET_COMPOSE_FILE}" 2>/dev/null; then
+        log "当前 Compose 未启用 Web 控制台，无需清理"
+        return 0
+    fi
+
+    if [[ ! -f ${db_file} ]]; then
+        die "未找到控制台数据库：${db_file}（Web 控制台可能尚未启动过）"
+    fi
+
+    if ! command -v sqlite3 >/dev/null 2>&1; then
+        log "未找到 sqlite3，尝试自动安装"
+        install_system_packages sqlite3
+        if ! command -v sqlite3 >/dev/null 2>&1; then
+            die "未找到 sqlite3，请手动安装后重试：apt-get install -y sqlite3"
+        fi
+    fi
+
+    if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+        compose_cmd=(docker compose)
+    elif command -v docker-compose >/dev/null 2>&1; then
+        compose_cmd=(docker-compose)
+    else
+        die "未检测到可用的 Docker Compose，无法安全停止容器"
+    fi
+
+    printf '\n当前控制台账户：\n'
+    sqlite3 "${db_file}" "select printf('  %s', username) from users order by id;" || true
+
+    default_count="$(sqlite3 "${db_file}" \
+        "select count(*) from users where username in ('admin','user');" 2>/dev/null || printf '0')"
+    if [[ ${default_count} == "0" ]]; then
+        log "未发现 admin / user 默认账户，无需清理"
+        return 0
+    fi
+
+    remaining="$(sqlite3 "${db_file}" \
+        "select count(*) from users where username not in ('admin','user');" 2>/dev/null || printf '0')"
+
+    printf '\n'
+    warn "即将永久删除 ${default_count} 个默认账户（admin / user）"
+    if [[ ${remaining} == "0" ]]; then
+        printf '\n%s\n' "检测到你还没有注册自己的账号！"
+        printf '%s\n' "删除默认账户后将没有任何账号可以登录控制台。"
+        printf '%s\n' "请先在控制台注册自己的账号并确认能登录，再回来执行本操作。"
+        read -r -p "仍要继续？（输入 yes 确认，其他取消）" confirm || die "读取输入失败"
+        if [[ ${confirm} != "yes" ]]; then
+            log "已取消"
+            return 0
+        fi
+    else
+        printf '除默认账户外，另有 %s 个自有账号。\n' "${remaining}"
+        printf '%s\n' "请确认这些账号你都能正常登录，否则删除后可能无法进入控制台。"
+        read -r -p "确认删除默认账户？[y/N] " confirm || die "读取输入失败"
+        if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
+            log "已取消"
+            return 0
+        fi
+    fi
+
+    backup_file="${db_file}.bak.$(date '+%Y%m%d%H%M%S')"
+    log "备份数据库到 ${backup_file}"
+    cp -a "${db_file}" "${backup_file}" || die "数据库备份失败，已中止"
+    for ext in wal shm; do
+        if [[ -f "${db_file}-${ext}" ]]; then
+            cp -a "${db_file}-${ext}" "${backup_file}-${ext}" || true
+        fi
+    done
+
+    log "停止 Web 控制台容器"
+    "${compose_cmd[@]}" -f "${ET_COMPOSE_FILE}" stop "${ET_WEB_SERVICE_NAME}" || die "停止容器失败，已中止"
+
+    log "删除默认账户及其分组关联"
+    if ! sqlite3 "${db_file}" \
+        "delete from users_groups where user_id in (select id from users where username in ('admin','user')); \
+         delete from users where username in ('admin','user');"; then
+        "${compose_cmd[@]}" -f "${ET_COMPOSE_FILE}" start "${ET_WEB_SERVICE_NAME}" || true
+        die "删除失败，数据库未改动；可从 ${backup_file} 恢复"
+    fi
+
+    log "启动 Web 控制台容器"
+    "${compose_cmd[@]}" -f "${ET_COMPOSE_FILE}" start "${ET_WEB_SERVICE_NAME}" || \
+        warn "容器启动失败，请手动检查：${compose_cmd[*]} -f ${ET_COMPOSE_FILE} ps"
+
+    local left
+    left="$(sqlite3 "${db_file}" \
+        "select count(*) from users where username in ('admin','user');" 2>/dev/null || printf '未知')"
+
+    printf '\n清理后账户：\n'
+    sqlite3 "${db_file}" "select printf('  %s', username) from users order by id;" || true
+
+    if [[ ${left} == "0" ]]; then
+        log "默认账户已删除"
+    else
+        warn "仍残留 ${left} 个默认账户，请检查数据库"
+    fi
+
+    log "备份文件：${backup_file}（如误删可用它恢复）"
+    log "建议同时在 compose 的 command 中加入 --disable-registration，防止他人注册"
 }
 
 et_config_menu() {
@@ -1263,10 +1378,11 @@ et_menu() {
         printf '%s\n' " 3) 修改配置"
         printf '%s\n' " 4) 查看状态"
         printf '%s\n' " 5) 卸载"
+        printf '%s\n' " 6) 清理 Web 控制台默认账户（admin / user）"
         printf '%s\n' " 0) 返回主菜单"
         printf '%s\n' "=============================================="
 
-        IFS= read -r -p "请选择操作 [0-5]：" choice || die "读取输入失败"
+        IFS= read -r -p "请选择操作 [0-6]：" choice || die "读取输入失败"
 
         case "${choice}" in
             1)
@@ -1286,11 +1402,14 @@ et_menu() {
             5)
                 et_uninstall_menu
                 ;;
+            6)
+                et_clean_default_accounts
+                ;;
             0)
                 return 0
                 ;;
             *)
-                printf '请输入 0、1、2、3、4 或 5。\n' >&2
+                printf '请输入 0、1、2、3、4、5 或 6。\n' >&2
                 ;;
         esac
     done
