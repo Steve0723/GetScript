@@ -1,0 +1,227 @@
+# GetScript · 运维安装管理脚本
+
+一个脚本集成多个运维工具的安装与管理，通过菜单选择模块。目前包含：
+
+- **EasyTier**：客户端 / 服务端一键安装，服务端可选部署 Web 控制台
+- **Certbot**：证书申请、查看与删除（Debian/Ubuntu）
+
+## 一键安装
+
+```bash
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh)"
+```
+
+没有 `curl` 时：
+
+```bash
+sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh)"
+```
+
+也可以先下载再运行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/<你的账号>/<仓库>/main/install.sh -o install.sh
+sudo bash install.sh
+```
+
+可选参数：
+
+```bash
+sudo bash install.sh example.com   # 预填 Certbot 域名
+sudo bash install.sh --help
+sudo bash install.sh --version
+```
+
+## 主菜单
+
+```
+================ 安装管理程序 ================
+脚本版本：1.0.0
+ 1) EasyTier 组网（客户端 / 服务端）
+ 2) Certbot 证书管理
+ 0) 退出
+==============================================
+```
+
+## EasyTier 模块
+
+子菜单：
+
+- `1` 安装客户端
+- `2` 安装服务端
+- `3` 修改配置
+- `4` 查看状态
+- `5` 卸载
+- `0` 返回主菜单
+
+### 客户端
+
+脚本从 GitHub 获取最新稳定版，自动识别 Linux 架构，下载二进制并安装到 `/usr/bin`。安装前检查 `systemd`、`curl`/`wget`、`unzip`，缺 `curl`/`wget` 或 `unzip` 时自动调用系统包管理器安装。
+
+交互输入：
+
+- `--hostname`
+- `--ipv4`
+- `--network-name`
+- `--network-secret`
+- `--peers`（多个地址用空格分隔，脚本会生成多个 `--peers` 参数）
+
+客户端由 systemd 管理，服务文件为 `/etc/systemd/system/easytier.service`。
+
+### 服务端
+
+生成 `/opt/easytier/docker-compose.yml`，包含：
+
+- `easytier/easytier:latest`（easytier-core）
+- `containrrr/watchtower`（自动更新）
+- `easytier/easytier:latest`（easytier-web-embed，**可选**）
+
+默认监听：
+
+- `tcp://0.0.0.0:11010`
+- `udp://0.0.0.0:11010`
+- `wss://0.0.0.0:11011`
+
+### Web 控制台
+
+安装服务端时会询问是否启用 Web 控制台，默认启用。启用后追加一个 `easytier-web` 服务，与 easytier-core 并行运行，**不改变原有组网配置**。
+
+交互输入：
+
+| 项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 访问地址 | 自动探测公网 IP | 域名或 IP，浏览器访问用，会写入 `--api-host` |
+| Web/API 端口 | `11211` | `--api-server-port` |
+| 配置下发端口 | `22020` | `--config-server-port` |
+| 配置下发协议 | `udp` | `--config-server-protocol`，支持 `tcp`/`udp`/`ws` |
+
+安装完成后：
+
+- 打开 `http://<访问地址>:<Web/API 端口>` 即可进入控制台
+- 首次访问先注册账号；控制台内置 `admin`/`admin` 与 `user`/`user`，**请立即修改密码**
+- 节点接入自建控制台：
+
+```bash
+easytier-core -w udp://<访问地址>:22020/<控制台用户名>
+```
+
+Web 控制台数据（账号、数据库 `et.db`）保存在 `/opt/easytier-web`，卸载服务端时会单独询问是否删除。
+
+### 环境变量
+
+客户端：
+
+| 变量 | 说明 |
+| --- | --- |
+| `EASYTIER_VERSION` | 指定版本，默认取 GitHub 最新稳定版 |
+| `EASYTIER_ARCH` | 指定架构，默认自动检测 |
+| `GITHUB_API_BASE` | GitHub API 地址，可配置代理前缀 |
+| `GITHUB_DOWNLOAD_BASE` | 下载地址，可配置代理前缀 |
+
+服务端：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `COMPOSE_DIR` | `/opt/easytier` | Docker Compose 项目目录 |
+| `TIME_ZONE` | `Asia/Shanghai` | 容器时区 |
+| `EASYTIER_WEB_CONSOLE` | `y` | Web 控制台默认是否启用（`y`/`n`） |
+| `EASYTIER_WEB_PORT` | `11211` | Web/API 端口默认值 |
+| `EASYTIER_WEB_CONFIG_PORT` | `22020` | 配置下发端口默认值 |
+| `EASYTIER_WEB_CONFIG_PROTOCOL` | `udp` | 配置下发协议默认值 |
+| `EASYTIER_WEB_DATA_DIR` | `/opt/easytier-web` | Web 控制台数据目录 |
+
+非交互示例：
+
+```bash
+sudo env \
+  EASYTIER_VERSION=v2.6.4 \
+  EASYTIER_ARCH=x86_64 \
+  bash install.sh
+```
+
+### 查看状态
+
+菜单选择 `4`，再选择客户端或服务端。客户端显示 systemd 状态和节点信息；服务端显示容器状态、easytier 日志，以及启用 Web 控制台时的 web 日志。
+
+手动查看：
+
+```bash
+systemctl status easytier
+easytier-cli node
+docker compose -f /opt/easytier/docker-compose.yml ps
+docker compose -f /opt/easytier/docker-compose.yml logs -f easytier
+docker compose -f /opt/easytier/docker-compose.yml logs -f easytier-web
+```
+
+### 卸载
+
+菜单选择 `5`，再选择客户端或服务端。
+
+- 客户端：停止并移除 systemd 服务，删除 `/usr/bin` 中的 EasyTier 二进制
+- 服务端：停止并删除 Compose 容器（含 Web 控制台），删除 `/opt/easytier`；`/opt/easytier-web` 与 `/etc/easytier` 是否删除会单独询问
+
+## Certbot 模块
+
+仅支持 Debian/Ubuntu（需要 `apt-get`），不满足时提示并返回主菜单。
+
+子菜单：
+
+- `1` 安装 Certbot
+- `2` 生成证书
+- `3` 查看证书
+- `4` 删除证书
+- `0` 返回主菜单
+
+行为：
+
+- 仅在缺失时安装 `certbot`、`python3-certbot-nginx`、`python3-certbot-dns-cloudflare`
+- Cloudflare 凭据存放在 `/root/.secrets/certbot/cloudflare.ini`，权限 `400`
+- 生成证书时询问 Cloudflare 邮箱与 Global API Key，已有凭据可复用或替换
+- 证书路径使用 Certbot 默认的 `/etc/letsencrypt/live/<域名>`
+- 在 `/etc/cron.d/certbot-renew` 创建每月续期任务，续期成功后 reload Nginx
+- 删除证书前需要确认
+
+环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `CERTBOT_SECRETS_DIR` | `/root/.secrets/certbot` | 凭据目录 |
+| `CLOUDFLARE_CREDENTIALS_FILE` | `<凭据目录>/cloudflare.ini` | 凭据文件路径 |
+
+### 安全提示
+
+- 脚本需要 `sudo` 运行
+- 不要提交或分享 Cloudflare 凭据
+- 当前使用 Cloudflare Global API Key，建议条件允许时换成权限受限的 API Token
+- 部署 Web 控制台后请立即修改 `admin` / `user` 默认密码
+
+## 新增模块
+
+1. 编写模块函数，统一使用模块前缀（如 `xx_`），避免重名；
+2. 编写入口函数 `xx_menu()`，提供自己的子菜单，`0) 返回主菜单`；
+3. 在脚本的「模块注册」区域登记一行：
+
+```bash
+register_module "xxx" "显示名称" xx_menu
+```
+
+主菜单会自动多出这一项，无需改动菜单代码。
+
+## 目录结构
+
+```
+install.sh    合并后的脚本（公共内核 + 各模块）
+README.md     本文档
+LICENSE       MIT 许可证
+.gitignore    Git 忽略规则
+```
+
+## 许可证
+
+[MIT](LICENSE)
+
+## 来源
+
+- EasyTier 部分来自 [Steve0723/easytier-installer](https://github.com/Steve0723/easytier-installer) v1.3.1，新增 Web 控制台支持
+- Certbot 部分来自 [Steve0723/certbot-installer](https://github.com/Steve0723/certbot-installer)
+- Web 控制台参数参考 [EasyTier 官方文档](https://easytier.cn/guide/network/web-console.html)

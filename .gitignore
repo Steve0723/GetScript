@@ -1,0 +1,33 @@
+# 临时与备份文件
+*.tmp
+*.tmp.*
+*.bak
+*.orig
+*.swp
+*.swo
+*~
+
+# 日志
+*.log
+
+# 编辑器 / IDE
+.vscode/
+.idea/
+*.sublime-project
+*.sublime-workspace
+
+# 系统文件
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 本地测试产物
+/tmp/
+et-test/
+smoke*.sh
+
+# 凭据（切勿提交）
+cloudflare.ini
+*.secrets
+.env
+.env.*
