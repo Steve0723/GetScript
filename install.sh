@@ -3,10 +3,9 @@
 # 合并安装管理脚本
 #   - EasyTier 模块（来自 Steve0723/easytier-installer v1.3.1）
 #   - Certbot 模块（来自 Steve0723/certbot-installer）
-#   - k3s 模块（来自 Steve0723/k3s-install-script）
 #   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 运行（脚本约 140KB，超过 Linux 单参数上限约 128KB，
+# 运行（脚本约 155KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
 #   curl -fsSL <raw-url>/install.sh -o install.sh
 #   sudo bash install.sh
@@ -101,6 +100,649 @@ install_system_packages() {
     fi
 
     log "系统依赖安装完成"
+}
+
+# ====================================================================
+# 多语言（i18n）
+# ====================================================================
+# 语言：zh（默认） / en
+# 优先级：--lang 参数 > GETSCRIPT_LANG 环境变量 > 启动时交互选择 > zh
+#
+# 实现方式：运行时翻译层，不改动各模块的调用点。
+#   - printf / read 被同名函数包装，输出前把中文字符串替换为英文；
+#   - 先查精确词典，再查正则规则（处理带变量的消息），都查不到则保持中文原文；
+#   - 语言不是 en 时包装函数直接透传，行为与原脚本一致。
+# 词典与规则见下方 I18N_CATALOG / I18N_RULES 两段 heredoc。
+
+SCRIPT_LANG=""
+I18N_READY=0
+I18N_SUPPORTED=0
+I18N_OUT=""
+I18N_RULE_RE=()
+I18N_RULE_EN=()
+
+if ((BASH_VERSINFO[0] >= 4)); then
+    declare -A I18N_DICT=()
+    I18N_SUPPORTED=1
+else
+    I18N_DICT=()
+fi
+
+# 载入词典与规则。词典每行：中文原文<TAB>英文；规则每行：正则<TAB>英文模板
+i18n_load() {
+    local line=""
+    local key=""
+
+    while IFS=$'\t' builtin read -r line || [[ -n ${line} ]]; do
+        if [[ -z ${line} || ${line} == \#* ]]; then
+            continue
+        fi
+        if [[ ${line} != *$'\t'* ]]; then
+            continue
+        fi
+        key="${line%%$'\t'*}"
+        I18N_DICT["${key}"]="${line#*$'\t'}"
+    done <<'I18N_CATALOG'
+警告：%s\n	Warning: %s\n
+错误：%s\n	Error: %s\n
+更新 apt 软件包索引	Updating apt package index
+系统依赖安装完成	System dependencies installed
+无法获取 EasyTier 最新版本，请检查网络或使用 EASYTIER_VERSION 指定版本	Cannot get the latest EasyTier version, check the network or specify a version with EASYTIER_VERSION
+%s（直接回车=留空；参考：%s）：	%s (press Enter to leave empty; reference: %s): 
+%s（直接回车=留空）：	%s (press Enter to leave empty): 
+%s [%s]：	%s [%s]: 
+%s：	%s: 
+读取输入失败	Failed to read input
+该项不能为空，请重新输入。\n	This field cannot be empty, please re-enter.\n
+只允许字母、数字、点、下划线和连字符，请重新输入。\n	Only letters, digits, dots, underscores and hyphens are allowed, please re-enter.\n
+请输入有效的 IPv4 地址，例如 10.128.1.14。\n	Please enter a valid IPv4 address, e.g. 10.128.1.14.\n
+请输入完整地址，例如 tcp://example.com:11010。\n	Please enter the full address, e.g. tcp://example.com:11010.\n
+请输入 1-65535 之间的端口号。\n	Please enter a port number between 1 and 65535.\n
+请输入域名或 IP 地址，例如 example.com 或 203.0.113.10。\n	Please enter a domain or IP address, e.g. example.com or 203.0.113.10.\n
+请输入完整 URL，例如 https://easytier.example.com 或 http://203.0.113.10:11211。\n	Please enter the full URL, e.g. https://easytier.example.com or http://203.0.113.10:11211.\n
+只支持 tcp、udp 或 ws。\n	Only tcp, udp or ws are supported.\n
+只支持 udp、tcp、ws 或 wss。\n	Only udp, tcp, ws or wss are supported.\n
+只允许字母、数字、点、下划线和连字符，且需以字母或数字开头。\n	Only letters, digits, dots, underscores and hyphens are allowed, and it must start with a letter or digit.\n
+不能包含空格、反斜杠、双引号、$ 或 %% 字符，请重新输入。\n	Must not contain spaces, backslashes, double quotes, $ or %% characters, please re-enter.\n
+校验并解压安装包	Verifying and extracting the package
+安装包校验失败	Package verification failed
+未在安装包中找到二进制目录	Binary directory not found in the package
+安装包中没有找到 easytier 可执行文件	The easytier executable was not found in the package
+未找到 Docker，请先安装 Docker	Docker not found, please install Docker first
+未找到 Docker Compose，请安装 docker compose 插件或 docker-compose	Docker Compose not found, please install the docker compose plugin or docker-compose
+Docker 服务未运行，请先启动 Docker：systemctl enable --now docker	The Docker service is not running, please start Docker first: systemctl enable --now docker
+当前系统未检测到 systemd，客户端模式仅支持 systemd 环境	systemd not detected on this system, client mode only supports systemd
+未找到 curl 或 wget，请先安装其中一个	Neither curl nor wget found, please install one of them first
+未找到 unzip，请手动安装后重试	unzip not found, please install it manually and retry
+开始安装 EasyTier 客户端	Installing the EasyTier client
+\n请选择客户端配置方式：\n	\nSelect the client configuration mode:\n
+  1) CLI 组网：配置写在本机，不受控制台管理\n	  1) CLI networking: config is stored locally and not managed by the console\n
+  2) 接入 Web 控制台：配置由控制台下发，节点可在面板中管理\n	  2) Join the web console: config is delivered by the console, nodes can be managed in the panel\n
+请选择 [1-2]：	Select [1-2]: 
+请输入 1 或 2。\n	Please enter 1 or 2.\n
+\n请按提示输入 EasyTier 客户端配置：\n	\nEnter the EasyTier client configuration as prompted:\n
+\n接入控制台说明：\n	\nNotes on joining the console:\n
+  - 用户名必须与控制台中注册的账号完全一致\n	  - The username must exactly match the account registered in the console\n
+  - 请勿使用默认的 admin / user 账户，否则节点会被任意登录者管理\n	  - Do not use the default admin / user accounts, otherwise the node can be managed by anyone who logs in\n
+  - 接入后网络参数（网络名称/密钥/IP/对等节点）由控制台下发\n	  - After joining, network parameters (network name/secret/IP/peer) are delivered by the console\n
+  - 服务端防火墙/安全组必须放行配置下发端口，且协议与端口要和下面填写的一致，\n	  - The server firewall/security group must allow the config delivery port, and the protocol and port must match what you enter below,\n
+    否则节点会一直拿不到配置（easytier-cli node 提示 no running instances found）\n\n	    otherwise the node will never get the config (easytier-cli node reports no running instances found)\n\n
+\n即将写入以下配置：\n	\nThe following configuration will be written:\n
+  配置服务器:     %s\n	  Config server:   %s\n
+  网络参数:       由控制台下发\n	  Network params:  delivered by the console\n
+确认安装并启动 EasyTier？[y/N] 	Install and start EasyTier? [y/N] 
+已取消安装	Installation cancelled
+停止正在运行的 EasyTier 服务	Stopping the running EasyTier service
+加载 systemd 配置并启动服务	Reloading the systemd config and starting the service
+查看节点：easytier-cli node	View node: easytier-cli node
+Peers（多个地址用空格分隔，例如 tcp://example.com:11010 udp://example.com:11010）：	Peers (separate multiple addresses with spaces, e.g. tcp://example.com:11010 udp://example.com:11010): 
+无效地址：%s。请使用 tcp://、udp://、ws://、wss:// 或 quic:// 开头。\n	Invalid address: %s. Please start with tcp://, udp://, ws://, wss:// or quic://.\n
+开始安装 EasyTier 服务端	Installing the EasyTier server
+\n请按提示输入 EasyTier 服务端配置：\n	\nEnter the EasyTier server configuration as prompted:\n
+\n是否同时部署 Web 控制台（easytier-web-embed）？\n	\nDeploy the web console (easytier-web-embed) as well?\n
+\nWeb 控制台地址说明：\n	\nWeb console address notes:\n
+  --api-host 告诉前端「API 后端在哪」，必须是浏览器能访问的完整 URL。\n	  --api-host tells the frontend where the API backend is; it must be a full URL the browser can access.\n
+  用 Nginx 反代时填反代地址，例如 https://easytier.example.com；\n	  When using Nginx as a reverse proxy, enter the proxy address, e.g. https://easytier.example.com;\n
+  直接用 IP 访问时填 http://<公网IP>:<端口>；\n	  When accessing by IP directly, enter http://<public IP>:<port>;\n
+  留空则不写该参数，需要在控制台页面手动指定 API 后端地址。\n\n	  Leave empty to omit this parameter; you must then set the API backend address manually on the console page.\n\n
+  API 访问地址:   %s\n	  API address:     %s\n
+  API 访问地址:   未设置（需在控制台页面手动指定）\n	  API address:     not set (must be set manually on the console page)\n
+  Web/API 端口:   %s\n	  Web/API port:    %s\n
+  配置下发:       %s://%s:%s\n	  Config delivery: %s://%s:%s\n
+  Web 数据目录:   %s\n	  Web data dir:    %s\n
+  Web 控制台:     未启用\n	  Web console:     disabled\n
+确认写入配置并启动服务端？[y/N] 	Write the config and start the server? [y/N] 
+拉取 Docker 镜像	Pulling the Docker image
+启动 EasyTier 服务端和 Watchtower	Starting the EasyTier server and Watchtower
+EasyTier 服务端安装完成	EasyTier server installed
+查看容器：docker ps	View containers: docker ps
+请确保防火墙已放行 TCP/UDP 11010 和 TCP 11011	Make sure the firewall allows TCP/UDP 11010 and TCP 11011
+Web 控制台：未设置 API 地址，打开页面后需手动指定 API 后端地址	Web console: API address not set; you must specify the API backend address manually after opening the page
+首次访问请先注册账号；控制台内置 admin/admin 与 user/user 账户，请立即修改密码	On first visit, register an account first; the console ships with admin/admin and user/user accounts, change the passwords immediately
+注意：配置下发端口需能被节点直连，Nginx 反代不会转发 UDP	Note: the config delivery port must be directly reachable by nodes; an Nginx reverse proxy does not forward UDP
+      节点端若提示 no running instances found，通常是这里未放行或协议填错	      If the node reports no running instances found, it is usually because this port is not allowed or the protocol is wrong
+未检测到 EasyTier 客户端安装	EasyTier client installation not detected
+\n将卸载 EasyTier 客户端：\n	\nThe EasyTier client will be uninstalled:\n
+  停止并移除 systemd 服务：%s\n	  Stop and remove the systemd service: %s\n
+  删除服务文件：%s\n	  Delete the service file: %s\n
+  删除二进制文件：	  Delete the binary file: 
+确认卸载 EasyTier 客户端？[y/N] 	Uninstall the EasyTier client? [y/N] 
+已取消卸载	Uninstall cancelled
+EasyTier 客户端卸载完成	EasyTier client uninstalled
+未检测到 EasyTier 服务端安装	EasyTier server installation not detected
+\n将卸载 EasyTier 服务端：\n	\nThe EasyTier server will be uninstalled:\n
+  停止并删除 Docker Compose 容器（含 Web 控制台）\n	  Stop and remove the Docker Compose containers (including the web console)\n
+  删除配置目录：%s\n	  Delete the config directory: %s\n
+  Web 控制台数据目录：%s\n	  Web console data directory: %s\n
+  数据目录：%s\n	  Data directory: %s\n
+确认卸载 EasyTier 服务端？[y/N] 	Uninstall the EasyTier server? [y/N] 
+停止并删除 EasyTier 服务端容器	Stopping and removing the EasyTier server containers
+未检测到可用的 Docker Compose，跳过容器清理	No usable Docker Compose detected, skipping container cleanup
+EasyTier 服务端卸载完成	EasyTier server uninstalled
+未知	Unknown
+未检测到 EasyTier 客户端，请先安装	EasyTier client not detected, please install it first
+\n客户端升级信息：\n	\nClient upgrade info:\n
+  当前版本：%s\n	  Current version: %s\n
+  目标版本：%s\n	  Target version:  %s\n
+  架构：    %s\n	  Architecture:   %s\n
+  说明：    只替换二进制文件，不改动 %s\n\n	  Note:           only the binary is replaced, %s is left untouched\n\n
+客户端已是最新版本，无需升级	The client is already up to date, no upgrade needed
+确认升级 EasyTier 客户端？[y/N] 	Upgrade the EasyTier client? [y/N] 
+已取消升级	Upgrade cancelled
+升级失败，尝试恢复原服务	Upgrade failed, trying to restore the previous service
+EasyTier 客户端升级失败，请检查网络后重试	EasyTier client upgrade failed, please check the network and retry
+重启 EasyTier 服务	Restarting the EasyTier service
+未检测到 EasyTier 服务端，请先安装	EasyTier server not detected, please install it first
+\n服务端升级信息：\n	\nServer upgrade info:\n
+  目标版本：镜像 easytier/easytier:latest（Compose 中固定使用 latest）\n	  Target version: image easytier/easytier:latest (Compose always uses latest)\n
+  Compose： %s\n	  Compose:       %s\n
+  说明：    只拉取最新镜像并重建容器，%s 与 %s 中的数据保留\n\n	  Note:          only the latest image is pulled and the container is recreated; data in %s and %s is kept\n\n
+确认升级 EasyTier 服务端？[y/N] 	Upgrade the EasyTier server? [y/N] 
+拉取最新镜像	Pulling the latest image
+重建并启动容器	Recreating and starting the containers
+EasyTier 服务端升级完成	EasyTier server upgraded
+提示：Compose 中启用了 Watchtower，镜像有新版本时也会自动更新	Note: Watchtower is enabled in Compose, so the image is also updated automatically when a new version is available
+\n客户端服务状态：\n	\nClient service status:\n
+运行状态：运行中\n	Running status: running\n
+运行状态：未运行\n	Running status: not running\n
+未找到 easytier-cli，无法查看节点信息	easytier-cli not found, cannot view node info
+\n节点信息：\n	\nNode info:\n
+easytier-core 进程正常，但当前没有任何运行中的网络实例	The easytier-core process is running, but there is no running network instance
+常见原因：	Common causes: 
+  1) 客户端连不上配置服务器（服务端防火墙/安全组未放行配置下发端口，或协议与端口不一致）	  1) The client cannot reach the config server (the server firewall/security group does not allow the config delivery port, or the protocol and port do not match)
+  2) 控制台中不存在该用户名（配置服务器 URL 路径即 token，服务端默认不自动创建用户）	  2) The username does not exist in the console (the config server URL path is the token; the server does not create users automatically by default)
+  3) 控制台尚未给该设备下发网络配置	  3) The console has not delivered the network config to this device yet
+  failed to connect to config server; retrying → 网络 / 防火墙 / 协议	  failed to connect to config server; retrying → network / firewall / protocol
+  config-server heartbeat failed            → 控制台用户名不存在	  config-server heartbeat failed            → console username does not exist
+无法获取节点信息	Failed to get node info
+未检测到可用的 Docker Compose	No usable Docker Compose detected
+\n容器状态：\n	\nContainer status:\n
+\nEasyTier 服务端最近日志：\n	\nRecent EasyTier server logs:\n
+\nWeb 控制台最近日志：\n	\nRecent web console logs:\n
+当前 Compose 未启用 Web 控制台，无需清理	The web console is not enabled in the current Compose, nothing to clean up
+未找到 sqlite3，尝试自动安装	sqlite3 not found, trying to install it automatically
+未找到 sqlite3，请手动安装后重试：apt-get install -y sqlite3	sqlite3 not found, please install it manually and retry: apt-get install -y sqlite3
+未检测到可用的 Docker Compose，无法安全停止容器	No usable Docker Compose detected, cannot stop the containers safely
+\n当前控制台账户：\n	\nCurrent console accounts:\n
+未发现 admin / user 默认账户，无需清理	No default admin / user accounts found, nothing to clean up
+检测到你还没有注册自己的账号！	You have not registered your own account yet!
+删除默认账户后将没有任何账号可以登录控制台。	After deleting the default accounts, no account will be able to log in to the console.
+请先在控制台注册自己的账号并确认能登录，再回来执行本操作。	Register your own account in the console and confirm you can log in, then come back to run this operation.
+仍要继续？（输入 yes 确认，其他取消）	Continue anyway? (type yes to confirm, anything else cancels)
+已取消	Cancelled
+除默认账户外，另有 %s 个自有账号。\n	Besides the default accounts, you have %s account(s) of your own.\n
+请确认这些账号你都能正常登录，否则删除后可能无法进入控制台。	Make sure you can log in to all of these accounts, otherwise you may not be able to access the console after deletion.
+确认删除默认账户？[y/N] 	Delete the default accounts? [y/N] 
+数据库备份失败，已中止	Database backup failed, aborted
+停止 Web 控制台容器	Stopping the web console container
+停止容器失败，已中止	Failed to stop the container, aborted
+删除默认账户及其分组关联	Deleting the default accounts and their group associations
+启动 Web 控制台容器	Starting the web console container
+\n清理后账户：\n	\nAccounts after cleanup:\n
+默认账户已删除	Default accounts deleted
+建议同时在 compose 的 command 中加入 --disable-registration，防止他人注册	It is recommended to also add --disable-registration to the compose command to prevent others from registering
+================ 升级 EasyTier ================	================ Upgrade EasyTier ================
+ 1) 升级客户端（替换二进制，保留现有配置）	 1) Upgrade the client (replace the binary, keep the existing config)
+ 2) 升级服务端（拉取最新镜像并重建容器）	 2) Upgrade the server (pull the latest image and recreate the container)
+ 0) 返回上级菜单	 0) Back to the previous menu
+请选择 [0-2]：	Select [0-2]: 
+请输入 0、1 或 2。\n	Please enter 0, 1 or 2.\n
+================ 修改 EasyTier 配置 ================	================ Modify EasyTier Config ================
+ 1) 修改客户端配置	 1) Modify the client config
+ 2) 修改服务端配置	 2) Modify the server config
+================ 卸载 EasyTier ================	================ Uninstall EasyTier ================
+ 1) 卸载客户端	 1) Uninstall the client
+ 2) 卸载服务端	 2) Uninstall the server
+================ 查看 EasyTier 状态 ================	================ EasyTier Status ================
+ 1) 查看客户端状态	 1) View client status
+ 2) 查看服务端状态	 2) View server status
+================ EasyTier 管理 ================	================ EasyTier Management ================
+模块版本：%s\n	Module version: %s\n
+ 1) 安装客户端	 1) Install the client
+ 2) 安装服务端	 2) Install the server
+ 3) 修改配置	 3) Modify config
+ 4) 查看状态	 4) View status
+ 5) 卸载	 5) Uninstall
+ 6) 清理 Web 控制台默认账户（admin / user）	 6) Clean up the default web console accounts (admin / user)
+ 7) 升级	 7) Upgrade
+ 0) 返回主菜单	 0) Back to the main menu
+请选择操作 [0-7]：	Select an action [0-7]: 
+请输入 0、1、2、3、4、5、6 或 7。\n	Please enter 0, 1, 2, 3, 4, 5, 6 or 7.\n
+Certbot 及插件已安装，无需重复安装。\n	Certbot and its plugins are already installed, no need to install again.\n
+即将安装：%s\n	About to install: %s\n
+错误：apt-get update 失败。\n	Error: apt-get update failed.\n
+错误：Certbot 软件包安装失败。\n	Error: failed to install the Certbot packages.\n
+Certbot 安装完成。\n	Certbot installed.\n
+已存在 Cloudflare 凭据文件，是否重新输入邮箱和 API Key？[y/N]: 	A Cloudflare credentials file already exists. Re-enter the email and API Key? [y/N]: 
+继续使用已有 Cloudflare 凭据文件：%s\n	Keeping the existing Cloudflare credentials file: %s\n
+Cloudflare 邮箱: 	Cloudflare email: 
+错误：Cloudflare 邮箱和 Global API Key 不能为空。\n	Error: the Cloudflare email and Global API Key cannot be empty.\n
+错误：请先选择 1 安装 Certbot。\n	Error: please select 1 to install Certbot first.\n
+要签发证书的域名: 	Domain for the certificate: 
+错误：域名格式无效。\n	Error: invalid domain format.\n
+警告：未找到 /usr/sbin/nginx，续期后的 reload 命令会失败。\n	Warning: /usr/sbin/nginx not found, the reload command after renewal will fail.\n
+证书已存在，跳过初始签发：%s\n	The certificate already exists, skipping the initial issuance: %s\n
+Let's Encrypt 通知邮箱: 	Let's Encrypt notification email: 
+错误：Let's Encrypt 通知邮箱不能为空。\n	Error: the Let's Encrypt notification email cannot be empty.\n
+错误：证书签发失败。\n	Error: certificate issuance failed.\n
+证书目录：%s\n	Certificate directory: %s\n
+定时任务：/etc/cron.d/certbot-renew\n	Cron job: /etc/cron.d/certbot-renew\n
+证书处理完成。\n	Certificate processing done.\n
+证书数量：0\n	Certificate count: 0\n
+暂无证书。\n	No certificates.\n
+证书数量：%s\n	Certificate count: %s\n
+错误：读取证书信息失败。\n	Error: failed to read certificate info.\n
+暂无可删除的证书。\n	No certificates to delete.\n
+当前证书名称：\n	Current certificate name:\n
+要删除的证书名称: 	Certificate name to delete: 
+错误：证书名称无效。\n	Error: invalid certificate name.\n
+错误：证书不存在：%s\n	Error: the certificate does not exist: %s\n
+已取消删除。\n	Deletion cancelled.\n
+错误：证书删除失败。\n	Error: failed to delete the certificate.\n
+证书已删除：%s\n	Certificate deleted: %s\n
+未找到 apt-get，Certbot 模块仅支持 Debian/Ubuntu。	apt-get not found, the Certbot module only supports Debian/Ubuntu.
+================ Certbot 证书管理 ================	================ Certbot Certificate Management ================
+ 1) 安装 Certbot	 1) Install Certbot
+ 2) 生成证书	 2) Generate a certificate
+ 3) 查看证书	 3) View certificates
+ 4) 删除证书	 4) Delete a certificate
+请选择 [0-4]：	Select [0-4]: 
+请输入 0、1、2、3 或 4。\n	Please enter 0, 1, 2, 3 or 4.\n
+按回车键返回主菜单...	Press Enter to return to the main menu...
+运行依赖：	Runtime dependencies: 
+  %-10s %s已安装%s\n	  %-10s %sinstalled%s\n
+  %-10s %s缺失%s\n	  %-10s %smissing%s\n
+下载工具：	Download tools: 
+Realm：	Realm: 
+  %-10s %s未安装%s\n	  %-10s %snot installed%s\n
+依赖已安装	Dependencies installed
+请先安装缺少的依赖后重试	Please install the missing dependencies and retry
+未找到 curl 或 wget，无法下载 Realm	Neither curl nor wget found, cannot download Realm
+未安装	Not installed
+未能读取 GitHub 最新版本号，将直接使用 latest 下载地址	Could not read the latest GitHub version, falling back to the latest download URL
+Realm 下载或安装失败，请检查网络后重试	Failed to download or install Realm, please check the network and retry
+正在停止旧服务以完成更新...	Stopping the old service to complete the update...
+更新完成，服务已重新启动	Update complete, the service has been restarted
+Realm 已更新，但服务重启失败，请检查日志	Realm has been updated, but the service restart failed; please check the logs
+当前版本：%s\n	Current version: %s\n
+systemd 配置重载失败	Failed to reload the systemd config
+服务自启动设置失败	Failed to enable the service at boot
+无法识别初始化系统，将使用进程方式管理服务	Cannot identify the init system; the service will be managed as a process
+Realm 启动失败，日志尾部：	Realm failed to start, log tail: 
+配置验证失败，服务未启动	Config validation failed, the service was not started
+不支持的服务管理方式	Unsupported service management mode
+运行中	Running
+已停止	Stopped
+Realm 配置或运行检查失败：	Realm config or runtime check failed: 
+监听 IP 不能为空	The listen IP cannot be empty
+监听 IP 仅支持 IPv4 或 IPv6，例如 0.0.0.0、127.0.0.1、::	The listen IP only supports IPv4 or IPv6, e.g. 0.0.0.0, 127.0.0.1, ::
+目标 IP/域名不能为空	The target IP/domain cannot be empty
+WebSocket 路径必须以 / 开头	The WebSocket path must start with /
+WebSocket 路径不能包含反斜杠、分号或双引号	The WebSocket path must not contain backslashes, semicolons or double quotes
+UDP 明文	UDP plaintext
+TCP+UDP 明文	TCP+UDP plaintext
+WSS 服务端（加密）	WSS server (encrypted)
+WSS 客户端（加密）	WSS client (encrypted)
+WS 服务端（明文）	WS server (plaintext)
+WS 客户端（明文）	WS client (plaintext)
+TLS 服务端（加密）	TLS server (encrypted)
+TLS 客户端（加密）	TLS client (encrypted)
+TCP 明文	TCP plaintext
+当前没有转发规则	No forwarding rules
+序号	No.
+监听地址	Listen address
+目标地址	Target address
+类型	Type
+添加转发规则	Add a forwarding rule
+选择传输类型：	Select the transport type: 
+  %s1%s. TCP 明文\n	  %s1%s. TCP plaintext\n
+  %s2%s. UDP 明文\n	  %s2%s. UDP plaintext\n
+  %s3%s. TCP+UDP 明文\n	  %s3%s. TCP+UDP plaintext\n
+  %s4%s. WS WebSocket 明文\n	  %s4%s. WS WebSocket plaintext\n
+  %s5%s. WSS WebSocket 加密\n	  %s5%s. WSS WebSocket encrypted\n
+  %s6%s. TLS 加密\n	  %s6%s. TLS encrypted\n
+请选择 [1-6]，默认 1： 	Select [1-6], default 1: 
+选择本机在链路中的角色：	Select the role of this host in the link: 
+  %s1%s. 服务端：本机监听并接收 WebSocket/TLS 连接\n	  %s1%s. Server: this host listens for and accepts WebSocket/TLS connections\n
+  %s2%s. 客户端：本机主动连接远端 Realm\n	  %s2%s. Client: this host actively connects to the remote Realm\n
+请选择 [1-2]，默认 1： 	Select [1-2], default 1: 
+角色选择无效	Invalid role selection
+服务端证书：	Server certificate: 
+  %s1%s. 自动生成自签名证书\n	  %s1%s. Generate a self-signed certificate automatically\n
+  %s2%s. 使用现有证书和私钥\n	  %s2%s. Use an existing certificate and private key\n
+证书模式选择无效	Invalid certificate mode selection
+跳过证书校验（自签名证书或测试环境请选择是）	Skip certificate verification (choose yes for self-signed certificates or test environments)
+传输类型选择无效	Invalid transport type selection
+服务正在运行，正在应用新规则...	The service is running, applying the new rules...
+服务重启成功	Service restarted successfully
+规则已写入，但服务重启失败，请查看日志	The rules were written, but the service restart failed; please check the logs
+规则验证失败，已撤销本次修改	Rule validation failed, this change has been reverted
+Host/域名不能为空	The host/domain cannot be empty
+ [默认 %s]	 [default %s]
+：	: 
+连续输入错误 3 次，已返回主菜单	3 consecutive invalid inputs, returning to the main menu
+当前没有可删除的规则	No rules to delete
+请输入要删除的规则序号，输入 0 取消： 	Enter the number of the rule to delete, or 0 to cancel: 
+删除后的配置验证失败，操作已取消	Config validation after deletion failed, the operation was cancelled
+规则已删除	Rule deleted
+服务正在运行，正在应用变更...	The service is running, applying the changes...
+服务重启失败，请查看日志	Service restart failed, please check the logs
+当前系统未安装 crontab，无法管理定时任务	crontab is not installed on this system, cannot manage cron jobs
+健康检查间隔分钟数（1-60），默认 5： 	Health check interval in minutes (1-60), default 5: 
+间隔必须是 1-60 的整数	The interval must be an integer between 1 and 60
+已添加每日 04:00 Realm 更新任务	Added the daily 04:00 Realm update job
+服务健康检查任务已删除	The service health check job has been deleted
+每日更新任务已删除	The daily update job has been deleted
+当前没有由本脚本添加的定时任务	There are no cron jobs added by this script
+定时任务管理	Cron job management
+  %s1%s. 添加服务自动重启任务\n	  %s1%s. Add an automatic service restart job\n
+  %s2%s. 添加每日 Realm 更新任务\n	  %s2%s. Add a daily Realm update job\n
+  %s3%s. 查看定时任务\n	  %s3%s. View cron jobs\n
+  %s4%s. 删除自动重启任务\n	  %s4%s. Delete the automatic restart job\n
+  %s5%s. 删除每日更新任务\n	  %s5%s. Delete the daily update job\n
+  %s0%s. 返回主菜单\n	  %s0%s. Back to the main menu\n
+请选择 [0-5]： 	Select [0-5]: 
+选择无效	Invalid selection
+暂无日志	No logs
+确定完全卸载 Realm（包括配置、日志、服务和定时任务）？	Completely uninstall Realm (including config, logs, service and cron jobs)?
+当前不是 root，系统服务文件可能无法删除，已跳过系统服务清理	Not running as root, the system service files may not be removable; system service cleanup skipped
+Realm 已完全卸载，本管理脚本已保留	Realm has been completely uninstalled; this management script has been kept
+%s Realm 转发管理脚本 v%s %s\n	%s Realm forwarding management script v%s %s\n
+ 程序：%s\n	 Program: %s\n
+ 服务：%s\n	 Service: %s\n
+ 规则：%s 条\n	 Rules: %s\n
+ %s1%s. 安装/更新 Realm\n	 %s1%s. Install/update Realm\n
+ %s2%s. 添加转发规则\n	 %s2%s. Add a forwarding rule\n
+ %s3%s. 查看转发规则\n	 %s3%s. View forwarding rules\n
+ %s4%s. 删除转发规则\n	 %s4%s. Delete a forwarding rule\n
+ %s5%s. 启动服务\n	 %s5%s. Start the service\n
+ %s6%s. 停止服务\n	 %s6%s. Stop the service\n
+ %s7%s. 重启服务\n	 %s7%s. Restart the service\n
+ %s8%s. 定时任务管理\n	 %s8%s. Cron job management\n
+ %s9%s. 查看日志\n	 %s9%s. View logs\n
+ %s10%s. 完全卸载\n	 %s10%s. Uninstall completely\n
+ %s0%s. 退出脚本\n	 %s0%s. Exit the script\n
+Realm 未安装	Realm is not installed
+Realm 未安装，请从主菜单选择第 1 项安装	Realm is not installed; select item 1 in the main menu to install it
+guard: Realm 未安装	guard: Realm is not installed
+guard: Realm 服务未运行，尝试重启	guard: the Realm service is not running, trying to restart
+guard: Realm 服务已恢复	guard: the Realm service has recovered
+guard: Realm 服务恢复失败	guard: failed to recover the Realm service
+正在检查依赖...	Checking dependencies...
+缺少下载工具，无法自动安装 Realm	No download tool available, cannot install Realm automatically
+Realm 未安装，请从主菜单选择第 1 项手动安装	Realm is not installed; select item 1 in the main menu to install it manually
+请选择 [0-10]： 	Select [0-10]: 
+Realm 未安装，请先选择第 1 项安装	Realm is not installed, please select item 1 to install it first
+Realm 服务已在运行	The Realm service is already running
+服务启动失败	Failed to start the service
+Realm 服务已停止	The Realm service has been stopped
+Realm 服务未运行	The Realm service is not running
+Realm 服务已重启	The Realm service has been restarted
+服务重启失败	Failed to restart the service
+已返回主菜单	Returned to the main menu
+EasyTier 组网（客户端 / 服务端）	EasyTier networking (client / server)
+Certbot 证书管理	Certbot certificate management
+Realm 端口转发（规则 / 守护 / 更新）	Realm port forwarding (rules / watchdog / update)
+未知选项：$1（使用 --help 查看用法）	Unknown option: $1 (use --help to see the usage)
+================ 安装管理程序 ================	================ Install Manager ================
+脚本版本：%s\n	Script version: %s\n
+ 0) 退出	 0) Exit
+已退出安装管理程序	Exited the install manager
+请输入 0 或 1-%d。\n	Please enter 0 or 1-%d.\n
+用法: sudo bash %s [选项] [域名]\n	Usage: sudo bash %s [options] [domain]\n
+选项:\n	Options:\n
+  -h, --help     显示本帮助\n	  -h, --help     Show this help\n
+  --version      显示脚本版本\n	  --version      Show script version\n
+  --lang zh|en   界面语言 / interface language\n	  --lang zh|en   Interface language\n
+参数:\n	Arguments:\n
+  域名           可选，Certbot 模块生成证书时的默认域名\n	  domain         Optional, default domain used by the Certbot module\n
+子命令（供 Realm 定时任务使用，一般无需手动执行）:\n	Subcommands (for Realm cron jobs, usually not needed manually):\n
+模块:\n	Modules:\n
+用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]\n	Usage: sudo bash install.sh realm [check|install|update|show|run|guard|help]\n
+不带参数或使用 menu 时进入交互菜单。\n	Without arguments, or with "menu", the interactive menu is shown.\n
+该子命令主要供 cron 守护/更新任务调用。\n	This subcommand is mainly called by cron watchdog/update jobs.\n
+常用环境变量：\n	Common environment variables:\n
+  REALM_BIN               Realm 可执行文件路径\n	  REALM_BIN               Path to the Realm binary\n
+  REALM_CONFIG_DIR        配置目录\n	  REALM_CONFIG_DIR        Config directory\n
+  REALM_LOG_FILE          日志文件路径\n	  REALM_LOG_FILE          Log file path\n
+  REALM_PID_FILE          进程管理 PID 文件\n	  REALM_PID_FILE          PID file for process management\n
+  REALM_SKIP_CONFIG_TEST  设为 1 时跳过启动前配置测试\n	  REALM_SKIP_CONFIG_TEST  Set to 1 to skip the pre-start config test\n
+错误：	Error: 
+文件	file
+I18N_CATALOG
+
+    while IFS=$'\t' builtin read -r line || [[ -n ${line} ]]; do
+        if [[ -z ${line} || ${line} == \#* ]]; then
+            continue
+        fi
+        if [[ ${line} != *$'\t'* ]]; then
+            continue
+        fi
+        I18N_RULE_RE+=("${line%%$'\t'*}")
+        I18N_RULE_EN+=("${line#*$'\t'}")
+    done <<'I18N_RULES'
+^请使用 root 权限运行：sudo bash (.+)$	Please run as root: sudo bash $1
+^检测到缺少系统依赖：(.+)$	Missing system dependencies detected: $1
+^无法自动安装系统依赖：(.+)，请手动安装后重试$	Cannot install the system dependencies automatically: $1, please install them manually and retry
+^获取到的版本号格式不正确：(.+)$	The version obtained has an invalid format: $1
+^不支持的架构：(.+)。可使用 EASYTIER_ARCH 手动指定架构$	Unsupported architecture: $1. You can set the architecture manually with EASYTIER_ARCH
+^下载 EasyTier ([^[:space:]]+)（([^[:space:]]+)）$	Downloading EasyTier $1 ($2)
+^EasyTier (.+) 安装完成$	EasyTier $1 installed
+^请在控制台用 (.+) 登录，确认节点已出现后再下发网络配置$	Log in to the console with $1, confirm the node appears, then deliver the network config
+^请确认服务端防火墙/安全组已放行 ([^[:space:]]+) 端口 ([^[:space:]]+)，否则节点拿不到配置$	Make sure the server firewall/security group allows $1 port $2, otherwise the node cannot get the config
+^查看状态：systemctl status (.+)$	View status: systemctl status $1
+^启用 Web 控制台？\[(.+)/n\] $	Enable the web console? [$1/n] 
+^查看日志：(.+) -f ([^[:space:]]+) logs -f easytier$	View logs: $1 -f $2 logs -f easytier
+^Web 控制台：(.+)$	Web console: $1
+^节点接入控制台：easytier-core -w ([^[:space:]]+)://([^[:space:]]+):([^[:space:]]+)/<控制台用户名>$	Join the console from the node: easytier-core -w $1://$2:$3/<console username>
+^Web 控制台日志：(.+) -f ([^[:space:]]+) logs -f ([^[:space:]]+)$	Web console logs: $1 -f $2 logs -f $3
+^请确保防火墙已放行 TCP ([^[:space:]]+) 和 UDP ([^[:space:]]+)$	Make sure the firewall allows TCP $1 and UDP $2
+^请确保防火墙已放行 TCP ([^[:space:]]+) 和 TCP ([^[:space:]]+)$	Make sure the firewall allows TCP $1 and TCP $2
+^停止并禁用 (.+) 服务$	Stopping and disabling the $1 service
+^是否同时删除 Web 控制台数据目录 (.+)（含账号与数据库）？\[y/N\] $	Also delete the web console data directory $1 (including accounts and database)? [y/N] 
+^已保留 Web 控制台数据目录：(.+)$	The web console data directory has been kept: $1
+^是否同时删除数据目录 (.+)？\[y/N\] $	Also delete the data directory $1? [y/N] 
+^已保留数据目录：(.+)$	The data directory has been kept: $1
+^未找到 (.+)，仅替换了二进制文件，请手动启动客户端$	$1 not found, only the binary was replaced; please start the client manually
+^EasyTier 客户端已升级到 (.+)$	The EasyTier client has been upgraded to $1
+^如需回退：EASYTIER_VERSION=vX\.Y\.Z bash (.+) 后重新安装客户端$	To roll back: run EASYTIER_VERSION=vX.Y.Z bash $1 to reinstall the client
+^排查日志：journalctl -u (.+) -n 60 --no-pager$	Check the logs: journalctl -u $1 -n 60 --no-pager
+^未找到 Compose 文件：(.+)$	Compose file not found: $1
+^未找到控制台数据库：(.+)（Web 控制台可能尚未启动过）$	Console database not found: $1 (the web console may never have been started)
+^即将永久删除 ([0-9]+) 个默认账户（admin / user）$	About to permanently delete $1 default accounts (admin / user)
+^备份数据库到 (.+)$	Backing up the database to $1
+^删除失败，数据库未改动；可从 (.+) 恢复$	Deletion failed, the database was not modified; you can restore it from $1
+^容器启动失败，请手动检查：(.+) -f ([^[:space:]]+) ps$	Failed to start the container, please check manually: $1 -f $2 ps
+^仍残留 ([0-9]+) 个默认账户，请检查数据库$	$1 default accounts still remain, please check the database
+^备份文件：(.+)（如误删可用它恢复）$	Backup file: $1 (you can use it to recover from an accidental deletion)
+^确认删除证书 (.+) 及其续期配置？\[y/N\]: $	Delete the certificate $1 and its renewal config? [y/N]: 
+^缺少必要依赖：(.+)$	Missing required dependencies: $1
+^依赖自动安装失败，请手动安装：(.+)$	Automatic dependency installation failed, please install manually: $1
+^暂不支持当前架构：(.+)$	The current architecture is not supported yet: $1
+^检测到 Realm 最新版本：(.+)$	Latest Realm version detected: $1
+^下载：(.+)$	Downloading: $1
+^下载失败，尝试下一个安装包：(.+)$	Download failed, trying the next package: $1
+^解压失败：(.+)$	Extraction failed: $1
+^安装包中未找到 realm 可执行文件：(.+)$	The realm executable was not found in the package: $1
+^二进制不可用：(.+)$	Binary not usable: $1
+^安装完成：(.+)$	Installation complete: $1
+^无法创建配置目录：(.+)$	Cannot create the config directory: $1
+^无法创建日志目录：(.+)$	Cannot create the log directory: $1
+^已创建配置文件：(.+)$	Config file created: $1
+^Realm 已在运行，PID：([0-9]+)$	Realm is already running, PID: $1
+^Realm 已启动，PID：([0-9]+)$	Realm started, PID: $1
+^端口必须是 1-65535 的整数，当前为：(.+)$	The port must be an integer between 1 and 65535, current value: $1
+^端口必须是 1-65535，当前为：(.+)$	The port must be 1-65535, current value: $1
+^监听 IP 格式无效：(.+)$	Invalid listen IP format: $1
+^目标 IP/域名格式无效：(.+)$	Invalid target IP/domain format: $1
+^(.+) 请填写绝对路径$	$1 please enter an absolute path
+^(.+)不存在：(.+)$	$1 does not exist: $2
+^(.+)路径不能包含分号$	$1 path must not contain semicolons
+^本机端口 (.+) 已被占用$	Local port $1 is already in use
+^监听地址 (.+) 已存在，不能重复添加$	The listen address $1 already exists and cannot be added twice
+^规则已添加：([^[:space:]]+) -> ([^[:space:]]+)$	Rule added: $1 -> $2
+^Host/域名格式无效：(.+)$	Invalid host/domain format: $1
+^序号无效：(.+)$	Invalid number: $1
+^已添加服务健康检查任务，每 ([0-9]+) 分钟检查一次$	Service health check job added, checking every $1 minutes
+^日志文件：(.+)$	Log file: $1
+^选择无效：(.+)$	Invalid selection: $1
+^请选择操作 \[0-([0-9]+)\]：$	Select an action [0-$1]: 
+I18N_RULES
+
+    I18N_READY=1
+}
+
+# 翻译一个字符串，结果写入 I18N_OUT（避免命令替换丢失结尾换行）
+i18n_t() {
+    local s="$1"
+    local i=0
+    local n=0
+    local cap=""
+    local out=""
+
+    I18N_OUT="${s}"
+
+    if [[ ${SCRIPT_LANG} != "en" || ${I18N_READY} -ne 1 || ${I18N_SUPPORTED} -ne 1 ]]; then
+        return 0
+    fi
+
+    if [[ -n ${I18N_DICT["${s}"]+x} ]]; then
+        I18N_OUT="${I18N_DICT["${s}"]}"
+        return 0
+    fi
+
+    for i in "${!I18N_RULE_RE[@]}"; do
+        if [[ ${s} =~ ${I18N_RULE_RE[i]} ]]; then
+            out="${I18N_RULE_EN[i]}"
+            for n in 1 2 3 4 5 6 7 8 9; do
+                if [[ -n ${BASH_REMATCH[n]+x} ]]; then
+                    cap="${BASH_REMATCH[n]}"
+                    if [[ -n ${I18N_DICT["${cap}"]+x} ]]; then
+                        cap="${I18N_DICT["${cap}"]}"
+                    fi
+                    out="${out//\$$n/${cap}}"
+                fi
+            done
+            I18N_OUT="${out}"
+            return 0
+        fi
+    done
+
+    return 0
+}
+
+# 包装 printf：翻译格式串与含非 ASCII 字符的参数
+printf() {
+    if [[ ${SCRIPT_LANG} != "en" || ${I18N_READY} -ne 1 || ${I18N_SUPPORTED} -ne 1 || $# -eq 0 || $1 == -* ]]; then
+        builtin printf "$@"
+        return $?
+    fi
+
+    local __i18n_fmt="$1"
+    shift
+    local -a __i18n_args=()
+    local __i18n_a=""
+
+    i18n_t "${__i18n_fmt}"
+    __i18n_fmt="${I18N_OUT}"
+
+    for __i18n_a in "$@"; do
+        if [[ ${__i18n_a} == *[![:ascii:]]* ]]; then
+            i18n_t "${__i18n_a}"
+            __i18n_args+=("${I18N_OUT}")
+        else
+            __i18n_args+=("${__i18n_a}")
+        fi
+    done
+
+    builtin printf "${__i18n_fmt}" "${__i18n_args[@]}"
+}
+
+# 包装 read：翻译 -p 提示
+read() {
+    local -a __i18n_rargs=("$@")
+    local __i18n_i=0
+
+    if [[ ${SCRIPT_LANG} == "en" && ${I18N_READY} -eq 1 && ${I18N_SUPPORTED} -eq 1 ]]; then
+        for __i18n_i in "${!__i18n_rargs[@]}"; do
+            if [[ ${__i18n_rargs[__i18n_i]} == "-p" && -n ${__i18n_rargs[__i18n_i+1]+x} ]]; then
+                i18n_t "${__i18n_rargs[__i18n_i+1]}"
+                __i18n_rargs[__i18n_i+1]="${I18N_OUT}"
+                break
+            fi
+        done
+    fi
+
+    builtin read "${__i18n_rargs[@]}"
+}
+
+# 启动时载入词典，并读取环境变量中的语言设置
+i18n_init() {
+    case "${GETSCRIPT_LANG:-}" in
+        zh|en) SCRIPT_LANG="${GETSCRIPT_LANG}" ;;
+    esac
+
+    if [[ ${I18N_SUPPORTED} -eq 1 ]]; then
+        i18n_load
+    fi
+}
+
+# 未通过参数/环境变量指定语言时，进入主菜单前询问一次（非交互环境默认中文）
+i18n_select_lang() {
+    local choice=""
+
+    if [[ -n ${SCRIPT_LANG} ]]; then
+        return 0
+    fi
+
+    if [[ ! -t 0 || ! -t 1 ]]; then
+        SCRIPT_LANG="zh"
+        return 0
+    fi
+
+    builtin printf '\n请选择语言 / Select language:\n'
+    builtin printf '  1) 中文\n'
+    builtin printf '  2) English\n'
+    while true; do
+        if ! IFS= builtin read -r -p "请选择 [1-2] / Choose [1-2]: " choice; then
+            SCRIPT_LANG="zh"
+            return 0
+        fi
+        choice="$(trim "${choice}")"
+        case "${choice}" in
+            1)
+                SCRIPT_LANG="zh"
+                return 0
+                ;;
+            2)
+                SCRIPT_LANG="en"
+                return 0
+                ;;
+            *)
+                builtin printf '请输入 1 或 2 / Please enter 1 or 2.\n' >&2
+                ;;
+        esac
+    done
 }
 
 # ====================================================================
@@ -1913,791 +2555,6 @@ cb_menu() {
     done
 }
 
-
-# ====================================================================
-# 模块：k3s
-# ====================================================================
-
-# 通用 k3s 一键部署脚本（交互式菜单）
-#
-# 适用场景：
-# - 单控制面 / 多控制面（embedded etcd，支持 cluster-init + join）
-# - 混合架构（amd64/arm64）也可用，但请确保业务镜像是 multi-arch
-# - 可选：把 Ingress 控制器（k3s 默认 Traefik）固定到“入口节点”（通过标签选择）
-# - 可选：NFS 存储服务器 + NFS 动态 StorageClass（适合 RWX/共享文件；DB 更建议 local-path）
-#
-# 用法：在每台机器上分别执行本脚本，按菜单选择角色
-#   sudo bash k3s_setup.sh
-#
-# 重要提示（尤其是多控制面）：
-# - embedded etcd 对网络延迟/抖动敏感，建议控制面节点放在同地域/低延迟网络；
-#   跨地域仅建议用于学习，遇到控制面抖动属于正常现象。
-
-set -e
-set -u
-
-k3s_require_root() {
-    if [ "$(id -u)" -ne 0 ]; then
-        echo "请使用 root 运行此脚本" >&2
-        return 1
-    fi
-}
-
-k3s_command_exists() {
-    command -v "$1" >/dev/null 2>&1
-}
-
-k3s_random_token() {
-    tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || echo "defaulttokendefaulttokendefaultto"
-}
-
-k3s_ask_non_empty() {
-    local prompt="$1"
-    local val=""
-    while true; do
-        read -rp "${prompt}" val
-        if [ -n "${val}" ]; then
-            printf "%s" "${val}"
-            return 0
-        fi
-        # 提示必须走 stderr，否则会被 $(...) 捕获污染返回值
-        echo "输入不能为空，请重新输入。" >&2
-    done
-}
-
-k3s_ask_with_default() {
-    local prompt="$1"
-    local default_val="$2"
-    local val=""
-    read -rp "${prompt}" val
-    if [ -z "${val}" ]; then
-        printf "%s" "${default_val}"
-    else
-        printf "%s" "${val}"
-    fi
-}
-
-k3s_ask_yes_no() {
-    # 返回 0 表示 yes，1 表示 no
-    local prompt="$1"
-    local default_choice="$2"
-    local raw=""
-
-    while true; do
-        if [ "${default_choice}" = "y" ]; then
-            read -rp "${prompt} [Y/n]: " raw
-            raw=${raw:-y}
-        else
-            read -rp "${prompt} [y/N]: " raw
-            raw=${raw:-n}
-        fi
-
-        case "${raw}" in
-            y|Y) return 0 ;;
-            n|N) return 1 ;;
-            *) echo "请输入 y 或 n。" ;;
-        esac
-    done
-}
-
-k3s_ask_labels() {
-    local raw labels=""
-    read -rp "可选：为节点添加标签（用逗号或空格分隔，例如 region=hk,role=ingress，直接回车跳过）: " raw
-    if [ -n "${raw}" ]; then
-        IFS=', ' read -ra arr <<<"${raw}"
-        for label in "${arr[@]}"; do
-            if [ -n "${label}" ]; then
-                labels+=" --node-label ${label}"
-            fi
-        done
-    fi
-    printf "%s" "${labels}"
-}
-
-k3s_ask_taints() {
-    local raw taints=""
-    read -rp "可选：为节点添加污点（用逗号或空格分隔，例如 dedicated=ingress:NoSchedule，直接回车跳过）: " raw
-    if [ -n "${raw}" ]; then
-        IFS=', ' read -ra arr <<<"${raw}"
-        for taint in "${arr[@]}"; do
-            if [ -n "${taint}" ]; then
-                taints+=" --node-taint ${taint}"
-            fi
-        done
-    fi
-    printf "%s" "${taints}"
-}
-
-k3s_choose_k3s_mirror() {
-    if k3s_ask_yes_no "是否使用国内 k3s 安装镜像（INSTALL_K3S_MIRROR=cn）？" "n"; then
-        export INSTALL_K3S_MIRROR=cn
-        echo "已启用国内 k3s 安装镜像。"
-    else
-        unset INSTALL_K3S_MIRROR >/dev/null 2>&1 || true
-        echo "使用官方默认镜像。"
-    fi
-}
-
-k3s_prepare_common() {
-    echo "==== [通用初始化] 开始 ===="
-
-    echo "[1/4] 关闭 swap..."
-    swapoff -a || true
-    sed -ri 's/^\s*([^#]\S*\s+\S*\s+swap\s+\S+.*)$/# \1/' /etc/fstab || true
-
-    echo "[2/4] 安装基础工具（curl、nfs-common、vim、git）..."
-    if k3s_command_exists apt-get; then
-        apt-get update -y
-        apt-get install -y curl nfs-common vim git
-    else
-        echo "未检测到 apt-get，请自行安装 curl、nfs 客户端等工具。"
-    fi
-
-    echo "[3/4] 启用桥接转发..."
-    cat >/etc/modules-load.d/k3s.conf <<'EOF'
-br_netfilter
-EOF
-    modprobe br_netfilter >/dev/null 2>&1 || true
-    cat >/etc/sysctl.d/99-k3s.conf <<'EOF'
-net.bridge.bridge-nf-call-iptables = 1
-net.ipv4.ip_forward = 1
-EOF
-    sysctl --system >/dev/null
-
-    echo "[4/4] 通用初始化完成。若刚修改内核模块/参数，建议重启后再继续。"
-    echo "==== [通用初始化] 结束 ===="
-}
-
-k3s_setup_nfs_server() {
-    echo "==== [NFS 存储服务器配置] 开始 ===="
-
-    local nfs_dir nfs_net export_opts
-    nfs_dir=$(k3s_ask_with_default "请输入 NFS 导出目录 [默认 /data/k3s]: " "/data/k3s")
-    nfs_net=$(k3s_ask_non_empty "请输入允许访问的内网网段（CIDR，例如 10.10.0.0/16）: ")
-
-    export_opts="rw,sync,no_subtree_check"
-    if k3s_ask_yes_no "是否关闭 root_squash（no_root_squash，更省心但更不安全）？" "y"; then
-        export_opts+=",no_root_squash"
-    else
-        export_opts+=",root_squash"
-    fi
-
-    if k3s_command_exists apt-get; then
-        echo "[1/4] 安装 nfs-kernel-server..."
-        apt-get update -y
-        apt-get install -y nfs-kernel-server
-    else
-        echo "未检测到 apt-get，请确保已手动安装 nfs-kernel-server。"
-    fi
-
-    echo "[2/4] 创建目录 ${nfs_dir} ..."
-    mkdir -p "${nfs_dir}"
-    chown nobody:nogroup "${nfs_dir}" || true
-    chmod 0777 "${nfs_dir}"
-
-    echo "[3/4] 配置 /etc/exports..."
-    sed -i "\|${nfs_dir}|d" /etc/exports || true
-    cat >>/etc/exports <<EOF
-${nfs_dir} ${nfs_net}(${export_opts})
-EOF
-    exportfs -ra
-
-    echo "[4/4] 启动 NFS 服务..."
-    systemctl enable nfs-server >/dev/null 2>&1 || systemctl enable nfs-kernel-server >/dev/null 2>&1 || true
-    systemctl restart nfs-server >/dev/null 2>&1 || systemctl restart nfs-kernel-server >/dev/null 2>&1 || true
-
-    echo "NFS 已就绪：导出目录=${nfs_dir}，允许网段=${nfs_net}"
-    echo "==== [NFS 存储服务器配置] 结束 ===="
-}
-
-k3s_install_k3s_server_first() {
-    echo "==== [安装 k3s server（首个控制面）] 开始 ===="
-
-    local node_ip node_name overlay_iface token label_args taint_args disable_args extra_args install_exec
-    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
-    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
-    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
-
-    read -rp "请输入集群 TOKEN（回车自动生成）: " token
-    token=${token:-$(k3s_random_token)}
-
-    k3s_choose_k3s_mirror
-
-    label_args=$(k3s_ask_labels)
-    taint_args=$(k3s_ask_taints)
-
-    disable_args=""
-    if k3s_ask_yes_no "是否禁用 k3s servicelb（常见做法：入口用 Ingress/NodePort，避免占用 80/443）？" "y"; then
-        disable_args+=" --disable servicelb"
-    fi
-
-    install_exec="server \
-        --write-kubeconfig-mode 644 \
-        --node-name ${node_name} \
-        --node-ip ${node_ip} \
-        --advertise-address ${node_ip} \
-        --tls-san ${node_ip}${label_args}${taint_args}${disable_args}"
-
-    if k3s_ask_yes_no "是否启用 embedded etcd（多控制面 HA，首个节点将使用 --cluster-init）？" "n"; then
-        echo "提示：embedded etcd 对延迟/抖动敏感，控制面节点建议同地域/低延迟。"
-        install_exec+=" --cluster-init"
-    fi
-
-    if [ -n "${overlay_iface}" ]; then
-        install_exec+=" --flannel-iface ${overlay_iface}"
-    fi
-
-    extra_args=$(k3s_ask_with_default "可选：补充额外 server 参数（例如 --disable traefik；留空跳过）: " "")
-    if [ -n "${extra_args}" ]; then
-        install_exec+=" ${extra_args}"
-    fi
-
-    export K3S_TOKEN="${token}"
-    export INSTALL_K3S_EXEC="${install_exec}"
-
-    echo
-    echo "即将安装 k3s server，确认信息："
-    echo "  内网 IP   : ${node_ip}"
-    echo "  网卡      : ${overlay_iface:-<未指定>}"
-    echo "  节点名    : ${node_name}"
-    echo "  TOKEN     : ${token}"
-    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
-    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
-    read -rp "按回车继续，Ctrl+C 取消..." _
-
-    curl -sfL https://get.k3s.io | sh -
-
-    echo
-    echo "安装完成："
-    echo "  查看节点: sudo kubectl get node"
-    echo "  kubeconfig: /etc/rancher/k3s/k3s.yaml"
-    echo "  TOKEN（请保存）: ${token}"
-    echo "==== [安装 k3s server（首个控制面）] 结束 ===="
-}
-
-k3s_install_k3s_server_join() {
-    echo "==== [安装 k3s server（加入已有控制面）] 开始 ===="
-
-    local server_ip node_ip node_name overlay_iface token label_args taint_args disable_args extra_args install_exec
-    server_ip=$(k3s_ask_non_empty "请输入已存在的 server 内网 IP（用于加入控制面）: ")
-    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
-    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
-    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
-    token=$(k3s_ask_non_empty "请输入集群 TOKEN（与首个 server 相同）: ")
-
-    k3s_choose_k3s_mirror
-
-    label_args=$(k3s_ask_labels)
-    taint_args=$(k3s_ask_taints)
-
-    disable_args=""
-    if k3s_ask_yes_no "是否禁用 servicelb（建议与集群保持一致）？" "y"; then
-        disable_args+=" --disable servicelb"
-    fi
-
-    export K3S_URL="https://${server_ip}:6443"
-    export K3S_TOKEN="${token}"
-
-    install_exec="server \
-        --node-name ${node_name} \
-        --node-ip ${node_ip} \
-        --advertise-address ${node_ip} \
-        --tls-san ${node_ip}${label_args}${taint_args}${disable_args}"
-
-    if [ -n "${overlay_iface}" ]; then
-        install_exec+=" --flannel-iface ${overlay_iface}"
-    fi
-
-    extra_args=$(k3s_ask_with_default "可选：补充额外 server 参数（留空跳过）: " "")
-    if [ -n "${extra_args}" ]; then
-        install_exec+=" ${extra_args}"
-    fi
-
-    export INSTALL_K3S_EXEC="${install_exec}"
-
-    echo
-    echo "即将加入控制面（k3s server），确认信息："
-    echo "  目标 server: ${server_ip}"
-    echo "  本机 IP   : ${node_ip}"
-    echo "  网卡      : ${overlay_iface:-<未指定>}"
-    echo "  节点名    : ${node_name}"
-    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
-    echo "  K3S_URL   : ${K3S_URL}"
-    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
-    echo "提示：加入控制面要求集群处于 HA（embedded etcd / external datastore）模式。"
-    read -rp "按回车继续，Ctrl+C 取消..." _
-
-    curl -sfL https://get.k3s.io | sh -
-
-    echo "安装完成，请在任一 server 上执行：sudo kubectl get node"
-    echo "==== [安装 k3s server（加入已有控制面）] 结束 ===="
-}
-
-k3s_install_k3s_agent() {
-    echo "==== [安装 k3s agent] 开始 ===="
-
-    local server_ip node_ip node_name overlay_iface token label_args taint_args extra_args install_exec
-    server_ip=$(k3s_ask_non_empty "请输入任一 server 的内网 IP（agent 将连接它加入集群）: ")
-    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
-    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
-    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
-    token=$(k3s_ask_non_empty "请输入集群 TOKEN: ")
-
-    k3s_choose_k3s_mirror
-
-    label_args=""
-    taint_args=""
-    if k3s_ask_yes_no "是否将该节点标记为 Ingress 入口节点（自动加标签 ingress=true）？" "n"; then
-        label_args+=" --node-label ingress=true"
-        if k3s_ask_yes_no "是否为入口节点添加污点 dedicated=ingress:NoSchedule（避免普通业务挤占入口）？" "y"; then
-            taint_args+=" --node-taint dedicated=ingress:NoSchedule"
-        fi
-    fi
-
-    label_args+=$(k3s_ask_labels)
-    taint_args+=$(k3s_ask_taints)
-
-    export K3S_URL="https://${server_ip}:6443"
-    export K3S_TOKEN="${token}"
-
-    install_exec="agent --node-name ${node_name} --node-ip ${node_ip}${label_args}${taint_args}"
-    if [ -n "${overlay_iface}" ]; then
-        install_exec+=" --flannel-iface ${overlay_iface}"
-    fi
-
-    extra_args=$(k3s_ask_with_default "可选：补充额外 agent 参数（留空跳过）: " "")
-    if [ -n "${extra_args}" ]; then
-        install_exec+=" ${extra_args}"
-    fi
-
-    export INSTALL_K3S_EXEC="${install_exec}"
-
-    echo
-    echo "即将安装 k3s agent，确认信息："
-    echo "  server IP : ${server_ip}"
-    echo "  本机 IP   : ${node_ip}"
-    echo "  网卡      : ${overlay_iface:-<未指定>}"
-    echo "  节点名    : ${node_name}"
-    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
-    echo "  K3S_URL   : ${K3S_URL}"
-    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
-    read -rp "按回车继续，Ctrl+C 取消..." _
-
-    curl -sfL https://get.k3s.io | sh -
-
-    echo "安装完成，请在任一 server 上执行：sudo kubectl get node"
-    echo "==== [安装 k3s agent] 结束 ===="
-}
-
-k3s_ensure_kubectl_ready() {
-    if ! k3s_command_exists kubectl; then
-        echo "未检测到 kubectl。请在 k3s server 上执行本步骤，或安装 kubectl 后再试。"
-        return 1
-    fi
-
-    export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
-    if [ ! -f "${KUBECONFIG}" ]; then
-        echo "未找到 kubeconfig：${KUBECONFIG}"
-        echo "请确认你在 k3s server 上执行，或手动导出 KUBECONFIG。"
-        return 1
-    fi
-
-    return 0
-}
-
-k3s_configure_traefik_for_ingress_nodes() {
-    echo "==== [配置 Traefik：固定到入口节点 + 可选 NodePort] 开始 ===="
-    k3s_ensure_kubectl_ready || return 1
-
-    local label_key label_value service_mode nodeport_http nodeport_https add_toleration config_path
-    label_key=$(k3s_ask_with_default "入口节点标签 Key [默认 ingress]: " "ingress")
-    label_value=$(k3s_ask_with_default "入口节点标签 Value [默认 true]: " "true")
-
-    echo
-    echo "Ingress 暴露方式建议："
-    echo "  - NodePort：不占用 80/443，适合前置 Nginx/Caddy 做反代（推荐）"
-    echo "  - LoadBalancer：需要 servicelb 或云厂商 LB，可能占用 80/443"
-    if k3s_ask_yes_no "选择 NodePort 模式（推荐）？" "y"; then
-        service_mode="NodePort"
-        nodeport_http=$(k3s_ask_with_default "HTTP NodePort [默认 30080]: " "30080")
-        nodeport_https=$(k3s_ask_with_default "HTTPS NodePort [默认 30443]: " "30443")
-    else
-        service_mode="LoadBalancer"
-        nodeport_http=""
-        nodeport_https=""
-    fi
-
-    add_toleration="false"
-    if k3s_ask_yes_no "是否为 Traefik 添加 dedicated=ingress:NoSchedule 的容忍（入口节点常用污点）？" "y"; then
-        add_toleration="true"
-    fi
-
-    config_path="/var/lib/rancher/k3s/server/manifests/traefik-custom-config.yaml"
-    mkdir -p "$(dirname "${config_path}")"
-
-    if [ "${service_mode}" = "NodePort" ]; then
-        if [ "${add_toleration}" = "true" ]; then
-            cat >"${config_path}" <<EOF
-apiVersion: helm.cattle.io/v1
-kind: HelmChartConfig
-metadata:
-    name: traefik
-    namespace: kube-system
-spec:
-    valuesContent: |-
-        deployment:
-            nodeSelector:
-                ${label_key}: "${label_value}"
-            tolerations:
-                - key: "dedicated"
-                  operator: "Equal"
-                  value: "ingress"
-                  effect: "NoSchedule"
-        # NodePort：避免占用 80/443，便于前置反代
-        service:
-            type: NodePort
-            spec:
-                externalTrafficPolicy: Local
-        ports:
-            web:
-                nodePort: ${nodeport_http}
-            websecure:
-                nodePort: ${nodeport_https}
-EOF
-        else
-            cat >"${config_path}" <<EOF
-apiVersion: helm.cattle.io/v1
-kind: HelmChartConfig
-metadata:
-    name: traefik
-    namespace: kube-system
-spec:
-    valuesContent: |-
-        deployment:
-            nodeSelector:
-                ${label_key}: "${label_value}"
-        # NodePort：避免占用 80/443，便于前置反代
-        service:
-            type: NodePort
-            spec:
-                externalTrafficPolicy: Local
-        ports:
-            web:
-                nodePort: ${nodeport_http}
-            websecure:
-                nodePort: ${nodeport_https}
-EOF
-        fi
-    else
-        if [ "${add_toleration}" = "true" ]; then
-            cat >"${config_path}" <<EOF
-apiVersion: helm.cattle.io/v1
-kind: HelmChartConfig
-metadata:
-    name: traefik
-    namespace: kube-system
-spec:
-    valuesContent: |-
-        deployment:
-            nodeSelector:
-                ${label_key}: "${label_value}"
-            tolerations:
-                - key: "dedicated"
-                  operator: "Equal"
-                  value: "ingress"
-                  effect: "NoSchedule"
-EOF
-        else
-            cat >"${config_path}" <<EOF
-apiVersion: helm.cattle.io/v1
-kind: HelmChartConfig
-metadata:
-    name: traefik
-    namespace: kube-system
-spec:
-    valuesContent: |-
-        deployment:
-            nodeSelector:
-                ${label_key}: "${label_value}"
-EOF
-        fi
-    fi
-
-    echo "已写入配置：${config_path}"
-    echo "正在应用配置（可能触发 traefik 自动重部署）..."
-    kubectl apply -f "${config_path}" >/dev/null
-
-    echo "等待 traefik 重新部署（可能需要 10~60 秒）..."
-    kubectl -n kube-system rollout status deploy/traefik --timeout=180s >/dev/null 2>&1 || true
-
-    echo "==== traefik Pod 分布 ===="
-    kubectl -n kube-system get pod -l app.kubernetes.io/name=traefik -o wide || true
-    echo
-    echo "==== traefik Service 信息 ===="
-    kubectl -n kube-system get svc traefik -o wide || true
-
-    if [ "${service_mode}" = "NodePort" ]; then
-        echo
-        echo "提示：你可以让前置 Nginx/Caddy 继续监听 80/443，然后按域名反代到："
-        echo "  - http  -> 入口节点IP:${nodeport_http}"
-        echo "  - https -> 入口节点IP:${nodeport_https}"
-    fi
-
-    echo "==== [配置 Traefik：固定到入口节点 + 可选 NodePort] 结束 ===="
-}
-
-k3s_deploy_nfs_dynamic_storage() {
-    echo "==== [部署 NFS 动态 StorageClass] 开始 ===="
-    k3s_ensure_kubectl_ready || return 1
-
-    local nfs_server nfs_path sc_name set_default tmp_yaml
-    nfs_server=$(k3s_ask_non_empty "请输入 NFS 服务器内网 IP: ")
-    nfs_path=$(k3s_ask_with_default "请输入 NFS 导出路径 [默认 /data/k3s]: " "/data/k3s")
-    sc_name=$(k3s_ask_with_default "StorageClass 名称 [默认 nfs-rwx]: " "nfs-rwx")
-
-    echo
-    echo "建议："
-    echo "  - NFS 动态供给适合共享文件/RWX/练习；"
-    echo "  - 数据库更推荐 local-path（RWO + 固定节点），避免 NFS 跨网延迟与一致性风险。"
-
-    set_default="false"
-    if k3s_ask_yes_no "是否把 ${sc_name} 设为默认 StorageClass？（通常不建议，默认否）" "n"; then
-        set_default="true"
-    fi
-
-    tmp_yaml="/tmp/k3s-nfs-provisioner.yaml"
-    cat >"${tmp_yaml}" <<EOF
-apiVersion: v1
-kind: Namespace
-metadata:
-    name: nfs-system
----
-apiVersion: v1
-kind: ServiceAccount
-metadata:
-    name: nfs-provisioner
-    namespace: nfs-system
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-    name: nfs-provisioner-runner
-rules:
-    - apiGroups: [""]
-      resources: ["persistentvolumes"]
-      verbs: ["get", "list", "watch", "create", "delete"]
-    - apiGroups: [""]
-      resources: ["persistentvolumeclaims"]
-      verbs: ["get", "list", "watch", "update"]
-    - apiGroups: [""]
-      resources: ["events"]
-      verbs: ["create", "update", "patch"]
-    - apiGroups: ["storage.k8s.io"]
-      resources: ["storageclasses"]
-      verbs: ["get", "list", "watch"]
-    - apiGroups: [""]
-      resources: ["services", "endpoints"]
-      verbs: ["get", "list", "watch"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-    name: run-nfs-provisioner
-roleRef:
-    apiGroup: rbac.authorization.k8s.io
-    kind: ClusterRole
-    name: nfs-provisioner-runner
-subjects:
-    - kind: ServiceAccount
-      name: nfs-provisioner
-      namespace: nfs-system
----
-apiVersion: apps/v1
-kind: Deployment
-metadata:
-    name: nfs-provisioner
-    namespace: nfs-system
-spec:
-    replicas: 1
-    strategy:
-        type: Recreate
-    selector:
-        matchLabels:
-            app: nfs-provisioner
-    template:
-        metadata:
-            labels:
-                app: nfs-provisioner
-        spec:
-            serviceAccountName: nfs-provisioner
-            containers:
-                - name: nfs-provisioner
-                  image: registry.k8s.io/sig-storage/nfs-subdir-external-provisioner:v4.0.2
-                  env:
-                      - name: PROVISIONER_NAME
-                        value: nfs-system/nfs-provisioner
-                      - name: NFS_SERVER
-                        value: ${nfs_server}
-                      - name: NFS_PATH
-                        value: ${nfs_path}
-                  volumeMounts:
-                      - name: nfs-root
-                        mountPath: /persistentvolumes
-            volumes:
-                - name: nfs-root
-                  nfs:
-                      server: ${nfs_server}
-                      path: ${nfs_path}
----
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-    name: ${sc_name}
-    annotations:
-        storageclass.kubernetes.io/is-default-class: "false"
-provisioner: nfs-system/nfs-provisioner
-parameters:
-    archiveOnDelete: "true"
-reclaimPolicy: Delete
-volumeBindingMode: Immediate
-allowVolumeExpansion: true
-EOF
-
-    echo "正在部署 NFS 动态 StorageClass：${sc_name}"
-    kubectl apply -f "${tmp_yaml}" >/dev/null
-    kubectl -n nfs-system rollout status deploy/nfs-provisioner --timeout=180s >/dev/null 2>&1 || true
-
-    if [ "${set_default}" = "true" ]; then
-        echo "正在设置默认 StorageClass：${sc_name}"
-        local current_defaults
-        current_defaults=$(kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
-        if [ -n "${current_defaults}" ]; then
-            while read -r sc; do
-                if [ -n "${sc}" ] && [ "${sc}" != "${sc_name}" ]; then
-                    kubectl patch storageclass "${sc}" -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}' >/dev/null 2>&1 || true
-                fi
-            done <<<"${current_defaults}"
-        fi
-        kubectl patch storageclass "${sc_name}" -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}' >/dev/null
-    fi
-
-    echo "==== StorageClass 列表 ===="
-    kubectl get storageclass || true
-    echo "==== [部署 NFS 动态 StorageClass] 结束 ===="
-}
-
-k3s_post_config_wizard() {
-    echo "==== [控制面后置配置向导] 开始 ===="
-    k3s_ensure_kubectl_ready || return 1
-
-    echo "==== 节点列表 ===="
-    kubectl get node -o wide || true
-
-    echo
-    if k3s_ask_yes_no "是否配置 Traefik 固定到入口节点标签（并可选 NodePort）？" "y"; then
-        k3s_configure_traefik_for_ingress_nodes
-    else
-        echo "已跳过 Traefik 配置。"
-    fi
-
-    echo
-    if k3s_ask_yes_no "是否部署 NFS 动态 StorageClass（nfs-subdir-external-provisioner）？" "y"; then
-        k3s_deploy_nfs_dynamic_storage
-    else
-        echo "已跳过 NFS 动态存储部署。"
-    fi
-
-    echo
-    echo "==== 快速检查 ===="
-    kubectl get node -o wide || true
-    kubectl get storageclass 2>/dev/null || true
-    kubectl -n kube-system get pod -o wide | head -n 80 || true
-
-    echo "==== [控制面后置配置向导] 结束 ===="
-}
-
-k3s_cluster_quick_check() {
-    echo "==== [集群快速检查] 开始 ===="
-    k3s_ensure_kubectl_ready || return 1
-    kubectl get node -o wide || true
-    echo
-    kubectl get storageclass || true
-    echo
-    kubectl -n kube-system get pod -o wide || true
-    echo "==== [集群快速检查] 结束 ===="
-}
-
-k3s_uninstall_k3s() {
-    echo "==== [卸载 k3s] 开始 ===="
-    local server_uninstall="/usr/local/bin/k3s-uninstall.sh"
-    local agent_uninstall="/usr/local/bin/k3s-agent-uninstall.sh"
-
-    if [ ! -x "${server_uninstall}" ] && [ ! -x "${agent_uninstall}" ]; then
-        echo "未找到 k3s 卸载脚本，可能未安装 k3s。"
-        return 0
-    fi
-
-    if k3s_ask_yes_no "确认卸载本机 k3s？操作不可恢复" "n"; then
-        if [ -x "${server_uninstall}" ]; then
-            echo "检测到 server 安装，将执行：${server_uninstall}"
-            "${server_uninstall}"
-        elif [ -x "${agent_uninstall}" ]; then
-            echo "检测到 agent 安装，将执行：${agent_uninstall}"
-            "${agent_uninstall}"
-        fi
-        echo "卸载完成。"
-    else
-        echo "已取消卸载。"
-    fi
-
-    echo "==== [卸载 k3s] 结束 ===="
-}
-
-k3s_show_menu() {
-    cat <<'EOF'
-========================================
-  k3s 通用部署助手（交互式）
-========================================
-请选择当前机器要执行的操作：
-
-  1) 通用初始化（所有节点建议先执行）
-  2) 配置 NFS 存储服务器（可选）
-  3) 安装 k3s server（首个控制面）
-  4) 安装 k3s server（加入已有控制面）
-  5) 安装 k3s agent（worker/入口等）
-  6) 控制面后置配置向导（Traefik 固定入口 + NFS 动态 SC）
-  7) 集群快速检查（需要 kubectl/kubeconfig）
-  8) 卸载 k3s（自动检测 server/agent）
-
-  0) 返回主菜单
-EOF
-}
-
-# k3s 模块入口
-k3s_menu() {
-    local choice=""
-
-    while true; do
-        k3s_show_menu
-        IFS= read -r -p "请输入选项编号: " choice || die "读取输入失败"
-        case "${choice}" in
-            1) k3s_prepare_common ;;
-            2) k3s_setup_nfs_server ;;
-            3) k3s_install_k3s_server_first ;;
-            4) k3s_install_k3s_server_join ;;
-            5) k3s_install_k3s_agent ;;
-            6) k3s_post_config_wizard ;;
-            7) k3s_cluster_quick_check ;;
-            8) k3s_uninstall_k3s ;;
-            0) return 0 ;;
-            *) echo "无效选项：${choice}" ;;
-        esac
-
-        echo
-        IFS= read -r -p "按回车返回菜单，或 Ctrl+C 退出..." _ || die "读取输入失败"
-    done
-}
-
 # ====================================================================
 # 模块：Realm 转发
 # ====================================================================
@@ -2793,19 +2650,26 @@ else
 fi
 
 rl_info() {
-    printf '%b\n' "${RL_C_CYAN}${1}${RL_C_RESET}"
+    i18n_t "$1"
+    printf '%b\n' "${RL_C_CYAN}${I18N_OUT}${RL_C_RESET}"
 }
 
 rl_ok() {
-    printf '%b\n' "${RL_C_GREEN}${1}${RL_C_RESET}"
+    i18n_t "$1"
+    printf '%b\n' "${RL_C_GREEN}${I18N_OUT}${RL_C_RESET}"
 }
 
 rl_warn() {
-    printf '%b\n' "${RL_C_YELLOW}${1}${RL_C_RESET}" >&2
+    i18n_t "$1"
+    printf '%b\n' "${RL_C_YELLOW}${I18N_OUT}${RL_C_RESET}" >&2
 }
 
 rl_err() {
-    printf '%b\n' "${RL_C_RED}错误：${1}${RL_C_RESET}" >&2
+    local __rl_msg=""
+    i18n_t "$1"
+    __rl_msg="${I18N_OUT}"
+    i18n_t "错误："
+    printf '%b\n' "${RL_C_RED}${I18N_OUT}${__rl_msg}${RL_C_RESET}" >&2
 }
 
 rl_die() {
@@ -4286,20 +4150,18 @@ rl_dispatch_command() {
 }
 
 rl_usage() {
-    cat <<'EOF'
-用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]
-
-不带参数或使用 menu 时进入交互菜单。
-该子命令主要供 cron 守护/更新任务调用。
-
-常用环境变量：
-  REALM_BIN               Realm 可执行文件路径
-  REALM_CONFIG_DIR        配置目录
-  REALM_LOG_FILE          日志文件路径
-  REALM_PID_FILE          进程管理 PID 文件
-  REALM_INIT_SYSTEM       systemd / openrc / process
-  REALM_SKIP_CONFIG_TEST  设为 1 时跳过启动前配置测试
-EOF
+    printf '用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]\n'
+    printf '\n'
+    printf '不带参数或使用 menu 时进入交互菜单。\n'
+    printf '该子命令主要供 cron 守护/更新任务调用。\n'
+    printf '\n'
+    printf '常用环境变量：\n'
+    printf '  REALM_BIN               Realm 可执行文件路径\n'
+    printf '  REALM_CONFIG_DIR        配置目录\n'
+    printf '  REALM_LOG_FILE          日志文件路径\n'
+    printf '  REALM_PID_FILE          进程管理 PID 文件\n'
+    printf '  REALM_INIT_SYSTEM       systemd / openrc / process\n'
+    printf '  REALM_SKIP_CONFIG_TEST  设为 1 时跳过启动前配置测试\n'
 }
 
 rl_bootstrap() {
@@ -4383,7 +4245,6 @@ rl_menu() {
 
 register_module "easytier" "EasyTier 组网（客户端 / 服务端）" et_menu
 register_module "certbot" "Certbot 证书管理" cb_menu
-register_module "k3s" "k3s 集群部署（server / agent / NFS / Traefik）" k3s_menu
 register_module "realm" "Realm 端口转发（规则 / 守护 / 更新）" rl_menu
 
 # ====================================================================
@@ -4391,21 +4252,20 @@ register_module "realm" "Realm 端口转发（规则 / 守护 / 更新）" rl_me
 # ====================================================================
 
 usage() {
-    cat <<EOF
-用法: sudo bash ${SCRIPT_NAME} [选项] [域名]
-
-选项:
-  -h, --help     显示本帮助
-  --version      显示脚本版本
-
-参数:
-  域名           可选，Certbot 模块生成证书时的默认域名
-
-子命令（供 Realm 定时任务使用，一般无需手动执行）:
-  realm check|install|update|show|run|guard
-
-模块:
-EOF
+    printf '用法: sudo bash %s [选项] [域名]\n' "${SCRIPT_NAME}"
+    printf '\n'
+    printf '选项:\n'
+    printf '  -h, --help     显示本帮助\n'
+    printf '  --version      显示脚本版本\n'
+    printf '  --lang zh|en   界面语言 / interface language\n'
+    printf '\n'
+    printf '参数:\n'
+    printf '  域名           可选，Certbot 模块生成证书时的默认域名\n'
+    printf '\n'
+    printf '子命令（供 Realm 定时任务使用，一般无需手动执行）:\n'
+    printf '  realm check|install|update|show|run|guard\n'
+    printf '\n'
+    printf '模块:\n'
     local index
     for index in "${!MODULE_IDS[@]}"; do
         printf '  %d) %s\n' "$((index + 1))" "${MODULE_LABELS[index]}"
@@ -4422,6 +4282,19 @@ parse_args() {
             --version)
                 printf '%s %s\n' "${SCRIPT_NAME}" "${SCRIPT_VERSION}"
                 exit 0
+                ;;
+            --lang)
+                shift
+                case "${1:-}" in
+                    zh|en) SCRIPT_LANG="$1" ;;
+                    *) die "未知语言 / Unknown language: ${1:-}（仅支持 zh / en / only zh or en）" ;;
+                esac
+                ;;
+            --lang=*)
+                case "${1#--lang=}" in
+                    zh|en) SCRIPT_LANG="${1#--lang=}" ;;
+                    *) die "未知语言 / Unknown language: ${1#--lang=}（仅支持 zh / en / only zh or en）" ;;
+                esac
                 ;;
             realm)
                 # Realm 的非交互子命令，供 cron 守护/更新任务调用
@@ -4471,6 +4344,8 @@ main_menu() {
     done
 }
 
+i18n_init
 parse_args "$@"
 require_root
+i18n_select_lang
 main_menu

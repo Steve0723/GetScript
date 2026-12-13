@@ -4,12 +4,11 @@
 
 - **EasyTier**：客户端 / 服务端一键安装，服务端可选部署 Web 控制台
 - **Certbot**：证书申请、查看与删除（Debian/Ubuntu）
-- **k3s**：集群部署（server / agent / NFS 存储 / Traefik 配置）
 - **Realm**：端口转发（规则管理 / 守护 / 自动更新）
 
 ## 一键安装
 
-脚本约 140KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
+脚本约 155KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
@@ -35,9 +34,26 @@ sudo bash /usr/local/bin/getscript.sh
 
 ```bash
 sudo bash install.sh example.com   # 预填 Certbot 域名
+sudo bash install.sh --lang en     # 英文界面（等同 --lang=zh|en）
 sudo bash install.sh --help
 sudo bash install.sh --version
 ```
+
+## 界面语言
+
+脚本支持中文（默认）与英文两种界面，部分 VNC / 串口终端无法显示中文时可切换。
+
+语言按以下优先级确定：
+
+1. 命令行参数 `--lang zh` 或 `--lang en`（也支持 `--lang=zh` / `--lang=en`）
+2. 环境变量 `GETSCRIPT_LANG=zh|en`
+3. 进入主菜单前交互询问一次（仅当终端可交互）
+4. 以上都没有时使用中文
+
+说明：
+
+- `realm` 子命令（供 cron 定时任务调用）不会询问语言，未指定时按中文运行。
+- 翻译采用运行时翻译层：菜单、提示、日志、错误都会翻译；个别未收录的字符串会回退显示中文原文，不影响功能。
 
 ## 主菜单
 
@@ -46,8 +62,7 @@ sudo bash install.sh --version
 脚本版本：1.0.0
  1) EasyTier 组网（客户端 / 服务端）
  2) Certbot 证书管理
- 3) k3s 集群部署（server / agent / NFS / Traefik）
- 4) Realm 端口转发（规则 / 守护 / 更新）
+ 3) Realm 端口转发（规则 / 守护 / 更新）
  0) 退出
 ==============================================
 ```
@@ -358,27 +373,6 @@ sudo env EASYTIER_VERSION=v2.6.4 bash install.sh   # 重新走一遍客户端安
 - 当前使用 Cloudflare Global API Key，建议条件允许时换成权限受限的 API Token
 - 部署 Web 控制台后请立即修改 `admin` / `user` 默认密码
 
-## k3s 模块
-
-子菜单：
-
-- `1` 通用初始化（关闭 swap、装基础工具、开启桥接转发）
-- `2` 配置 NFS 存储服务器
-- `3` 安装 k3s server（首个控制面）
-- `4` 安装 k3s server（加入已有控制面）
-- `5` 安装 k3s agent
-- `6` 控制面后置配置向导（Traefik 固定入口 + NFS 动态 StorageClass）
-- `7` 集群快速检查
-- `8` 卸载 k3s
-- `0` 返回主菜单
-
-注意：
-
-- 多控制面使用 embedded etcd，对网络延迟敏感，建议控制面节点同地域
-- 首个控制面安装时会显示集群 TOKEN，**请妥善保存**，后续节点加入需要它
-- 安装过程通过官方脚本 `curl -sfL https://get.k3s.io | sh -` 完成
-- 可选国内镜像源（`INSTALL_K3S_MIRROR=cn`）
-
 ## Realm 模块
 
 子菜单：
@@ -435,7 +429,7 @@ register_module "xxx" "显示名称" xx_menu
 
 主菜单会自动多出这一项，无需改动菜单代码。
 
-**体积提醒**：脚本目前约 140KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
+**体积提醒**：脚本目前约 155KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
 
 ## 目录结构
 
@@ -455,6 +449,5 @@ LICENSE         MIT 许可证
 
 - EasyTier 部分来自 [Steve0723/easytier-installer](https://github.com/Steve0723/easytier-installer) v1.3.1，新增 Web 控制台支持
 - Certbot 部分来自 [Steve0723/certbot-installer](https://github.com/Steve0723/certbot-installer)
-- k3s 部分来自 [Steve0723/k3s-install-script](https://github.com/Steve0723/k3s-install-script)
 - Realm 部分来自 [Steve0723/realm-forward](https://github.com/Steve0723/realm-forward)
 - Web 控制台参数参考 [EasyTier 官方文档](https://easytier.cn/guide/network/web-console.html)
