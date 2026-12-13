@@ -264,6 +264,16 @@ et_valid_web_protocol() {
     [[ $1 =~ ^(tcp|udp|ws)$ ]]
 }
 
+# 节点接入控制台时 -w 支持的协议（比服务端下发协议多一个 wss）
+et_valid_console_protocol() {
+    [[ $1 =~ ^(tcp|udp|ws|wss)$ ]]
+}
+
+# 控制台用户名：需与控制台注册的用户名完全一致
+et_valid_console_username() {
+    [[ $1 =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
 et_detect_public_host() {
     local host=""
 
@@ -363,6 +373,18 @@ et_prompt_value() {
                     continue
                 fi
                 ;;
+            console_protocol)
+                if ! et_valid_console_protocol "${value}"; then
+                    printf '只支持 udp、tcp、ws 或 wss。\n' >&2
+                    continue
+                fi
+                ;;
+            console_username)
+                if ! et_valid_console_username "${value}"; then
+                    printf '只允许字母、数字、点、下划线和连字符，且需以字母或数字开头。\n' >&2
+                    continue
+                fi
+                ;;
             any)
                 if [[ ${value} =~ [[:space:]\\\"$%] ]]; then
                     printf '不能包含空格、反斜杠、双引号、$ 或 %% 字符，请重新输入。\n' >&2
@@ -423,6 +445,40 @@ et_write_service() {
     cat >"${ET_SERVICE_FILE}" <<EOF
 [Unit]
 Description=EasyTier network client
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=${exec_line}
+Restart=always
+RestartSec=5
+User=root
+Group=root
+LimitNOFILE=65535
+
+[Install]
+WantedBy=multi-user.target
+EOF
+}
+
+# 接入 Web 控制台的客户端：配置由控制台下发，
+# 因此不再写 --network-name / --network-secret / --peers。
+et_write_service_console() {
+    local hostname_value="$1"
+    local config_server="$2"
+    local exec_line=""
+
+    hostname_value="$(et_systemd_quote "${hostname_value}")"
+
+    exec_line="/usr/bin/easytier-core"
+    exec_line+=" --hostname \"${hostname_value}\""
+    exec_line+=" --config-server \"$(et_systemd_quote "${config_server}")\""
+    exec_line+=" --latency-first"
+
+    cat >"${ET_SERVICE_FILE}" <<EOF
+[Unit]
+Description=EasyTier network client (managed by web console)
 Wants=network-online.target
 After=network-online.target
 
@@ -640,6 +696,12 @@ et_run_client() {
     local node_ipv4=""
     local network_name=""
     local network_secret=""
+    local mode=""
+    local console_host=""
+    local console_port="${ET_WEB_CONFIG_PORT}"
+    local console_protocol="${ET_WEB_CONFIG_PROTOCOL}"
+    local console_username=""
+    local config_server=""
     local -a peer_array=()
 
     log "开始安装 EasyTier 客户端"
@@ -647,8 +709,68 @@ et_run_client() {
     version="$(et_get_latest_tag)"
     arch="$(et_get_arch)"
 
+    printf '\n请选择客户端配置方式：\n'
+    printf '  1) CLI 组网：配置写在本机，不受控制台管理\n'
+    printf '  2) 接入 Web 控制台：配置由控制台下发，节点可在面板中管理\n'
+    while true; do
+        IFS= read -r -p "请选择 [1-2]：" mode || die "读取输入失败"
+        mode="$(trim "${mode}")"
+        case "${mode}" in
+            1|2) break ;;
+            *) printf '请输入 1 或 2。\n' >&2 ;;
+        esac
+    done
+
     printf '\n请按提示输入 EasyTier 客户端配置：\n'
     node_hostname="$(et_prompt_value "Hostname（节点名称）" identifier)"
+
+    if [[ ${mode} == "2" ]]; then
+        printf '\n接入控制台说明：\n'
+        printf '  - 用户名必须与控制台中注册的账号完全一致\n'
+        printf '  - 请勿使用默认的 admin / user 账户，否则节点会被任意登录者管理\n'
+        printf '  - 接入后网络参数（网络名称/密钥/IP/对等节点）由控制台下发\n\n'
+
+        console_host="$(et_prompt_value "控制台地址（域名或 IP）" host)"
+        console_port="$(et_prompt_value "配置下发端口" port "${console_port}")"
+        console_protocol="$(et_prompt_value "配置下发协议（udp/tcp/ws/wss）" console_protocol "${console_protocol}")"
+        console_username="$(et_prompt_value "控制台用户名" console_username)"
+        config_server="${console_protocol}://${console_host}:${console_port}/${console_username}"
+
+        printf '\n即将写入以下配置：\n'
+        printf '  Hostname:       %s\n' "${node_hostname}"
+        printf '  配置服务器:     %s\n' "${config_server}"
+        printf '  网络参数:       由控制台下发\n'
+        printf '  Service:        %s\n\n' "${ET_SERVICE_FILE}"
+
+        read -r -p "确认安装并启动 EasyTier？[y/N] " confirm || die "读取输入失败"
+        if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
+            log "已取消安装"
+            return 0
+        fi
+
+        if systemctl is-active --quiet "${ET_SERVICE_NAME}.service"; then
+            log "停止正在运行的 EasyTier 服务"
+            systemctl stop "${ET_SERVICE_NAME}.service"
+        fi
+
+        et_install_binaries "${version}" "${arch}"
+        et_write_service_console "${node_hostname}" "${config_server}"
+
+        log "加载 systemd 配置并启动服务"
+        systemctl daemon-reload
+        if systemctl is-active --quiet "${ET_SERVICE_NAME}.service"; then
+            systemctl restart "${ET_SERVICE_NAME}.service"
+        else
+            systemctl enable --now "${ET_SERVICE_NAME}.service"
+        fi
+
+        log "EasyTier ${version} 安装完成"
+        log "请在控制台用 ${console_username} 登录，确认节点已出现后再下发网络配置"
+        log "查看状态：systemctl status ${ET_SERVICE_NAME}"
+        log "查看节点：easytier-cli node"
+        return 0
+    fi
+
     node_ipv4="$(et_prompt_value "IPv4 地址（例如 10.128.1.14）" ipv4)"
     network_name="$(et_prompt_value "Network name（网络名称）" identifier)"
     network_secret="$(et_prompt_value "Network secret（网络密钥）" any)"

@@ -62,6 +62,15 @@ sudo bash install.sh --version
 
 脚本从 GitHub 获取最新稳定版，自动识别 Linux 架构，下载二进制并安装到 `/usr/bin`。安装前检查 `systemd`、`curl`/`wget`、`unzip`，缺 `curl`/`wget` 或 `unzip` 时自动调用系统包管理器安装。
 
+安装时先选择配置方式：
+
+```
+  1) CLI 组网：配置写在本机，不受控制台管理
+  2) 接入 Web 控制台：配置由控制台下发，节点可在面板中管理
+```
+
+#### 方式 1：CLI 组网
+
 交互输入：
 
 - `--hostname`
@@ -69,6 +78,38 @@ sudo bash install.sh --version
 - `--network-name`
 - `--network-secret`
 - `--peers`（多个地址用空格分隔，脚本会生成多个 `--peers` 参数）
+
+生成的 `ExecStart`：
+
+```
+/usr/bin/easytier-core --hostname "节点名" --ipv4 "10.128.1.14" \
+  --network-name "网络名" --network-secret "密钥" --latency-first \
+  --peers "tcp://example.com:11010"
+```
+
+**注意**：CLI 组网的节点**不会出现在 Web 控制台里**，配置由机器本地管理。想确认连通性用 `easytier-cli node` / `easytier-cli peer`。
+
+#### 方式 2：接入 Web 控制台
+
+交互输入：
+
+| 项 | 默认值 | 说明 |
+| --- | --- | --- |
+| 控制台地址 | 无 | 域名或 IP |
+| 配置下发端口 | `22020` | 需与服务端一致 |
+| 配置下发协议 | `udp` | `udp` / `tcp` / `ws` / `wss` |
+| 控制台用户名 | 无 | 必须与控制台注册账号完全一致 |
+
+生成的 `ExecStart`：
+
+```
+/usr/bin/easytier-core --hostname "节点名" \
+  --config-server "udp://203.0.113.10:22020/你的用户名" --latency-first
+```
+
+接入后**网络参数（网络名称 / 密钥 / IP / 对等节点）由控制台下发**，脚本不再写入这些参数。安装完成后用该用户名登录控制台，确认节点出现后再下发网络配置。
+
+> **安全提醒**：请勿使用默认的 `admin` / `user` 账户接入节点。任何能登录该用户名的人都能管理该节点，官方 FAQ 明确指出「这反而会使它的所有内网服务暴露在你面前」。
 
 客户端由 systemd 管理，服务文件为 `/etc/systemd/system/easytier.service`。
 
@@ -160,10 +201,22 @@ API 访问地址（完整 URL，可留空）[http://203.0.113.10:11211]：https:
 
 - 打开 API 访问地址即可进入控制台
 - 首次访问先注册账号；控制台内置 `admin`/`admin` 与 `user`/`user`，**请立即修改密码**
-- 节点接入自建控制台：
+- 节点接入自建控制台（也可在客户端安装时选「方式 2」，脚本会自动生成）：
 
 ```bash
 easytier-core -w udp://<配置下发地址>:22020/<控制台用户名>
+```
+
+#### 注册自己的账号
+
+打开控制台页面，点 **Register** 标签注册。
+
+- **如果验证码刷不出来，说明 `--api-host` 填错了**（官方文档明确指出此症状）。
+- 注册的用户名就是节点 `-w` 参数斜杠后面那个，两边必须完全一致。
+- 建议注册完成后关闭自助注册，避免控制台暴露公网时被陌生人注册。`easytier-web-embed` 支持 `--disable-registration` 参数，可在 compose 的 `command` 中追加：
+
+```yaml
+      - "--disable-registration"
 ```
 
 Web 控制台数据（账号、数据库 `et.db`）保存在 `/opt/easytier-web`，卸载服务端时会单独询问是否删除。
