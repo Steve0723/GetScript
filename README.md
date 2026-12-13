@@ -9,21 +9,26 @@
 
 ## 一键安装
 
+脚本约 130KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
+
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh)"
+curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
+sudo bash install.sh
 ```
 
 没有 `curl` 时：
 
 ```bash
-sudo bash -c "$(wget -qO- https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh)"
+wget -qO install.sh https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh
+sudo bash install.sh
 ```
 
-也可以先下载再运行：
+建议装到固定路径（Realm 定时任务需要脚本的真实落盘路径）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
-sudo bash install.sh
+sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o /usr/local/bin/getscript.sh
+sudo chmod +x /usr/local/bin/getscript.sh
+sudo bash /usr/local/bin/getscript.sh
 ```
 
 可选参数：
@@ -391,12 +396,14 @@ sudo bash install.sh realm update   # 更新：拉取最新版本
 sudo bash install.sh realm check    # 检查依赖
 ```
 
-**重要**：定时任务需要脚本的真实落盘路径。如果用 `bash -c "$(curl ...)"` 方式运行，脚本会回退查找 `/usr/local/bin/getscript.sh` 或 `/usr/local/bin/install.sh`。添加定时任务前，建议先把脚本保存到固定位置：
+**重要**：定时任务需要脚本的真实落盘路径。添加定时任务前，请先把脚本保存到固定位置（这也是推荐的安装方式）：
 
 ```bash
 sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o /usr/local/bin/getscript.sh
 sudo chmod +x /usr/local/bin/getscript.sh
 ```
+
+脚本会自动识别自身路径；若无法识别，会回退查找 `/usr/local/bin/getscript.sh` 或 `/usr/local/bin/install.sh`。
 
 ## 新增模块
 
@@ -409,6 +416,8 @@ register_module "xxx" "显示名称" xx_menu
 ```
 
 主菜单会自动多出这一项，无需改动菜单代码。
+
+**体积提醒**：脚本目前约 130KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
 
 ## 目录结构
 

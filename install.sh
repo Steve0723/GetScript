@@ -3,14 +3,19 @@
 # 合并安装管理脚本
 #   - EasyTier 模块（来自 Steve0723/easytier-installer v1.3.1）
 #   - Certbot 模块（来自 Steve0723/certbot-installer）
+#   - k3s 模块（来自 Steve0723/k3s-install-script）
+#   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 一键运行：
-#   sudo bash -c "$(curl -fsSL <raw-url>/install.sh)"
+# 运行（脚本约 130KB，超过 Linux 单参数上限约 128KB，
+#       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
+#   curl -fsSL <raw-url>/install.sh -o install.sh
+#   sudo bash install.sh
 #
 # 新增模块步骤：
 #   1. 编写模块函数，统一使用模块前缀（如 xx_xxx），避免与现有函数重名；
 #   2. 编写模块入口函数 xx_menu，提供自己的子菜单，"0) 返回主菜单"；
 #   3. 在“模块注册”区域调用 register_module <id> <显示名> <入口函数>。
+#   注意：脚本持续增长，接近 128KB 时请改用下载后执行的方式。
 #
 set -Eeuo pipefail
 
@@ -2486,7 +2491,7 @@ k3s_menu() {
 
 RL_SCRIPT_VERSION="1.0.0"
 # 定时任务需要脚本的真实落盘路径。
-# 用 bash -c "$(curl ...)" 运行时 BASH_SOURCE 不可靠，此时回退到已安装的副本。
+# 若脚本不是从真实文件启动（如被管道或 bash -c 传入），回退到已安装的副本。
 RL_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
 if [[ -z ${RL_SCRIPT_PATH} || ! -f ${RL_SCRIPT_PATH} ]]; then
     if [[ -f /usr/local/bin/getscript.sh ]]; then
