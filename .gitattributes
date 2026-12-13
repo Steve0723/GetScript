@@ -1,0 +1,9 @@
+# Shell 脚本必须保持 LF 换行，否则在 Linux 上执行会报错
+*.sh text eol=lf
+
+# 文档与配置统一 LF
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
