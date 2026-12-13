@@ -1394,12 +1394,2478 @@ cb_menu() {
     done
 }
 
+
+# ====================================================================
+# 模块：k3s
+# ====================================================================
+
+# 通用 k3s 一键部署脚本（交互式菜单）
+#
+# 适用场景：
+# - 单控制面 / 多控制面（embedded etcd，支持 cluster-init + join）
+# - 混合架构（amd64/arm64）也可用，但请确保业务镜像是 multi-arch
+# - 可选：把 Ingress 控制器（k3s 默认 Traefik）固定到“入口节点”（通过标签选择）
+# - 可选：NFS 存储服务器 + NFS 动态 StorageClass（适合 RWX/共享文件；DB 更建议 local-path）
+#
+# 用法：在每台机器上分别执行本脚本，按菜单选择角色
+#   sudo bash k3s_setup.sh
+#
+# 重要提示（尤其是多控制面）：
+# - embedded etcd 对网络延迟/抖动敏感，建议控制面节点放在同地域/低延迟网络；
+#   跨地域仅建议用于学习，遇到控制面抖动属于正常现象。
+
+set -e
+set -u
+
+k3s_require_root() {
+    if [ "$(id -u)" -ne 0 ]; then
+        echo "请使用 root 运行此脚本" >&2
+        return 1
+    fi
+}
+
+k3s_command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+k3s_random_token() {
+    tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32 || echo "defaulttokendefaulttokendefaultto"
+}
+
+k3s_ask_non_empty() {
+    local prompt="$1"
+    local val=""
+    while true; do
+        read -rp "${prompt}" val
+        if [ -n "${val}" ]; then
+            printf "%s" "${val}"
+            return 0
+        fi
+        # 提示必须走 stderr，否则会被 $(...) 捕获污染返回值
+        echo "输入不能为空，请重新输入。" >&2
+    done
+}
+
+k3s_ask_with_default() {
+    local prompt="$1"
+    local default_val="$2"
+    local val=""
+    read -rp "${prompt}" val
+    if [ -z "${val}" ]; then
+        printf "%s" "${default_val}"
+    else
+        printf "%s" "${val}"
+    fi
+}
+
+k3s_ask_yes_no() {
+    # 返回 0 表示 yes，1 表示 no
+    local prompt="$1"
+    local default_choice="$2"
+    local raw=""
+
+    while true; do
+        if [ "${default_choice}" = "y" ]; then
+            read -rp "${prompt} [Y/n]: " raw
+            raw=${raw:-y}
+        else
+            read -rp "${prompt} [y/N]: " raw
+            raw=${raw:-n}
+        fi
+
+        case "${raw}" in
+            y|Y) return 0 ;;
+            n|N) return 1 ;;
+            *) echo "请输入 y 或 n。" ;;
+        esac
+    done
+}
+
+k3s_ask_labels() {
+    local raw labels=""
+    read -rp "可选：为节点添加标签（用逗号或空格分隔，例如 region=hk,role=ingress，直接回车跳过）: " raw
+    if [ -n "${raw}" ]; then
+        IFS=', ' read -ra arr <<<"${raw}"
+        for label in "${arr[@]}"; do
+            if [ -n "${label}" ]; then
+                labels+=" --node-label ${label}"
+            fi
+        done
+    fi
+    printf "%s" "${labels}"
+}
+
+k3s_ask_taints() {
+    local raw taints=""
+    read -rp "可选：为节点添加污点（用逗号或空格分隔，例如 dedicated=ingress:NoSchedule，直接回车跳过）: " raw
+    if [ -n "${raw}" ]; then
+        IFS=', ' read -ra arr <<<"${raw}"
+        for taint in "${arr[@]}"; do
+            if [ -n "${taint}" ]; then
+                taints+=" --node-taint ${taint}"
+            fi
+        done
+    fi
+    printf "%s" "${taints}"
+}
+
+k3s_choose_k3s_mirror() {
+    if k3s_ask_yes_no "是否使用国内 k3s 安装镜像（INSTALL_K3S_MIRROR=cn）？" "n"; then
+        export INSTALL_K3S_MIRROR=cn
+        echo "已启用国内 k3s 安装镜像。"
+    else
+        unset INSTALL_K3S_MIRROR >/dev/null 2>&1 || true
+        echo "使用官方默认镜像。"
+    fi
+}
+
+k3s_prepare_common() {
+    echo "==== [通用初始化] 开始 ===="
+
+    echo "[1/4] 关闭 swap..."
+    swapoff -a || true
+    sed -ri 's/^\s*([^#]\S*\s+\S*\s+swap\s+\S+.*)$/# \1/' /etc/fstab || true
+
+    echo "[2/4] 安装基础工具（curl、nfs-common、vim、git）..."
+    if k3s_command_exists apt-get; then
+        apt-get update -y
+        apt-get install -y curl nfs-common vim git
+    else
+        echo "未检测到 apt-get，请自行安装 curl、nfs 客户端等工具。"
+    fi
+
+    echo "[3/4] 启用桥接转发..."
+    cat >/etc/modules-load.d/k3s.conf <<'EOF'
+br_netfilter
+EOF
+    modprobe br_netfilter >/dev/null 2>&1 || true
+    cat >/etc/sysctl.d/99-k3s.conf <<'EOF'
+net.bridge.bridge-nf-call-iptables = 1
+net.ipv4.ip_forward = 1
+EOF
+    sysctl --system >/dev/null
+
+    echo "[4/4] 通用初始化完成。若刚修改内核模块/参数，建议重启后再继续。"
+    echo "==== [通用初始化] 结束 ===="
+}
+
+k3s_setup_nfs_server() {
+    echo "==== [NFS 存储服务器配置] 开始 ===="
+
+    local nfs_dir nfs_net export_opts
+    nfs_dir=$(k3s_ask_with_default "请输入 NFS 导出目录 [默认 /data/k3s]: " "/data/k3s")
+    nfs_net=$(k3s_ask_non_empty "请输入允许访问的内网网段（CIDR，例如 10.10.0.0/16）: ")
+
+    export_opts="rw,sync,no_subtree_check"
+    if k3s_ask_yes_no "是否关闭 root_squash（no_root_squash，更省心但更不安全）？" "y"; then
+        export_opts+=",no_root_squash"
+    else
+        export_opts+=",root_squash"
+    fi
+
+    if k3s_command_exists apt-get; then
+        echo "[1/4] 安装 nfs-kernel-server..."
+        apt-get update -y
+        apt-get install -y nfs-kernel-server
+    else
+        echo "未检测到 apt-get，请确保已手动安装 nfs-kernel-server。"
+    fi
+
+    echo "[2/4] 创建目录 ${nfs_dir} ..."
+    mkdir -p "${nfs_dir}"
+    chown nobody:nogroup "${nfs_dir}" || true
+    chmod 0777 "${nfs_dir}"
+
+    echo "[3/4] 配置 /etc/exports..."
+    sed -i "\|${nfs_dir}|d" /etc/exports || true
+    cat >>/etc/exports <<EOF
+${nfs_dir} ${nfs_net}(${export_opts})
+EOF
+    exportfs -ra
+
+    echo "[4/4] 启动 NFS 服务..."
+    systemctl enable nfs-server >/dev/null 2>&1 || systemctl enable nfs-kernel-server >/dev/null 2>&1 || true
+    systemctl restart nfs-server >/dev/null 2>&1 || systemctl restart nfs-kernel-server >/dev/null 2>&1 || true
+
+    echo "NFS 已就绪：导出目录=${nfs_dir}，允许网段=${nfs_net}"
+    echo "==== [NFS 存储服务器配置] 结束 ===="
+}
+
+k3s_install_k3s_server_first() {
+    echo "==== [安装 k3s server（首个控制面）] 开始 ===="
+
+    local node_ip node_name overlay_iface token label_args taint_args disable_args extra_args install_exec
+    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
+    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
+    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
+
+    read -rp "请输入集群 TOKEN（回车自动生成）: " token
+    token=${token:-$(k3s_random_token)}
+
+    k3s_choose_k3s_mirror
+
+    label_args=$(k3s_ask_labels)
+    taint_args=$(k3s_ask_taints)
+
+    disable_args=""
+    if k3s_ask_yes_no "是否禁用 k3s servicelb（常见做法：入口用 Ingress/NodePort，避免占用 80/443）？" "y"; then
+        disable_args+=" --disable servicelb"
+    fi
+
+    install_exec="server \
+        --write-kubeconfig-mode 644 \
+        --node-name ${node_name} \
+        --node-ip ${node_ip} \
+        --advertise-address ${node_ip} \
+        --tls-san ${node_ip}${label_args}${taint_args}${disable_args}"
+
+    if k3s_ask_yes_no "是否启用 embedded etcd（多控制面 HA，首个节点将使用 --cluster-init）？" "n"; then
+        echo "提示：embedded etcd 对延迟/抖动敏感，控制面节点建议同地域/低延迟。"
+        install_exec+=" --cluster-init"
+    fi
+
+    if [ -n "${overlay_iface}" ]; then
+        install_exec+=" --flannel-iface ${overlay_iface}"
+    fi
+
+    extra_args=$(k3s_ask_with_default "可选：补充额外 server 参数（例如 --disable traefik；留空跳过）: " "")
+    if [ -n "${extra_args}" ]; then
+        install_exec+=" ${extra_args}"
+    fi
+
+    export K3S_TOKEN="${token}"
+    export INSTALL_K3S_EXEC="${install_exec}"
+
+    echo
+    echo "即将安装 k3s server，确认信息："
+    echo "  内网 IP   : ${node_ip}"
+    echo "  网卡      : ${overlay_iface:-<未指定>}"
+    echo "  节点名    : ${node_name}"
+    echo "  TOKEN     : ${token}"
+    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
+    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
+    read -rp "按回车继续，Ctrl+C 取消..." _
+
+    curl -sfL https://get.k3s.io | sh -
+
+    echo
+    echo "安装完成："
+    echo "  查看节点: sudo kubectl get node"
+    echo "  kubeconfig: /etc/rancher/k3s/k3s.yaml"
+    echo "  TOKEN（请保存）: ${token}"
+    echo "==== [安装 k3s server（首个控制面）] 结束 ===="
+}
+
+k3s_install_k3s_server_join() {
+    echo "==== [安装 k3s server（加入已有控制面）] 开始 ===="
+
+    local server_ip node_ip node_name overlay_iface token label_args taint_args disable_args extra_args install_exec
+    server_ip=$(k3s_ask_non_empty "请输入已存在的 server 内网 IP（用于加入控制面）: ")
+    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
+    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
+    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
+    token=$(k3s_ask_non_empty "请输入集群 TOKEN（与首个 server 相同）: ")
+
+    k3s_choose_k3s_mirror
+
+    label_args=$(k3s_ask_labels)
+    taint_args=$(k3s_ask_taints)
+
+    disable_args=""
+    if k3s_ask_yes_no "是否禁用 servicelb（建议与集群保持一致）？" "y"; then
+        disable_args+=" --disable servicelb"
+    fi
+
+    export K3S_URL="https://${server_ip}:6443"
+    export K3S_TOKEN="${token}"
+
+    install_exec="server \
+        --node-name ${node_name} \
+        --node-ip ${node_ip} \
+        --advertise-address ${node_ip} \
+        --tls-san ${node_ip}${label_args}${taint_args}${disable_args}"
+
+    if [ -n "${overlay_iface}" ]; then
+        install_exec+=" --flannel-iface ${overlay_iface}"
+    fi
+
+    extra_args=$(k3s_ask_with_default "可选：补充额外 server 参数（留空跳过）: " "")
+    if [ -n "${extra_args}" ]; then
+        install_exec+=" ${extra_args}"
+    fi
+
+    export INSTALL_K3S_EXEC="${install_exec}"
+
+    echo
+    echo "即将加入控制面（k3s server），确认信息："
+    echo "  目标 server: ${server_ip}"
+    echo "  本机 IP   : ${node_ip}"
+    echo "  网卡      : ${overlay_iface:-<未指定>}"
+    echo "  节点名    : ${node_name}"
+    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
+    echo "  K3S_URL   : ${K3S_URL}"
+    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
+    echo "提示：加入控制面要求集群处于 HA（embedded etcd / external datastore）模式。"
+    read -rp "按回车继续，Ctrl+C 取消..." _
+
+    curl -sfL https://get.k3s.io | sh -
+
+    echo "安装完成，请在任一 server 上执行：sudo kubectl get node"
+    echo "==== [安装 k3s server（加入已有控制面）] 结束 ===="
+}
+
+k3s_install_k3s_agent() {
+    echo "==== [安装 k3s agent] 开始 ===="
+
+    local server_ip node_ip node_name overlay_iface token label_args taint_args extra_args install_exec
+    server_ip=$(k3s_ask_non_empty "请输入任一 server 的内网 IP（agent 将连接它加入集群）: ")
+    node_ip=$(k3s_ask_non_empty "请输入本机用于集群通信的内网 IP（例如 easytier 的 IP）: ")
+    overlay_iface=$(k3s_ask_with_default "可选：请输入 overlay 网卡名（例如 easytier0；留空则不指定 --flannel-iface）: " "")
+    node_name=$(k3s_ask_with_default "设置节点名称（node-name）[默认使用主机名]: " "$(hostname)")
+    token=$(k3s_ask_non_empty "请输入集群 TOKEN: ")
+
+    k3s_choose_k3s_mirror
+
+    label_args=""
+    taint_args=""
+    if k3s_ask_yes_no "是否将该节点标记为 Ingress 入口节点（自动加标签 ingress=true）？" "n"; then
+        label_args+=" --node-label ingress=true"
+        if k3s_ask_yes_no "是否为入口节点添加污点 dedicated=ingress:NoSchedule（避免普通业务挤占入口）？" "y"; then
+            taint_args+=" --node-taint dedicated=ingress:NoSchedule"
+        fi
+    fi
+
+    label_args+=$(k3s_ask_labels)
+    taint_args+=$(k3s_ask_taints)
+
+    export K3S_URL="https://${server_ip}:6443"
+    export K3S_TOKEN="${token}"
+
+    install_exec="agent --node-name ${node_name} --node-ip ${node_ip}${label_args}${taint_args}"
+    if [ -n "${overlay_iface}" ]; then
+        install_exec+=" --flannel-iface ${overlay_iface}"
+    fi
+
+    extra_args=$(k3s_ask_with_default "可选：补充额外 agent 参数（留空跳过）: " "")
+    if [ -n "${extra_args}" ]; then
+        install_exec+=" ${extra_args}"
+    fi
+
+    export INSTALL_K3S_EXEC="${install_exec}"
+
+    echo
+    echo "即将安装 k3s agent，确认信息："
+    echo "  server IP : ${server_ip}"
+    echo "  本机 IP   : ${node_ip}"
+    echo "  网卡      : ${overlay_iface:-<未指定>}"
+    echo "  节点名    : ${node_name}"
+    echo "  镜像源    : ${INSTALL_K3S_MIRROR:-官方默认}"
+    echo "  K3S_URL   : ${K3S_URL}"
+    echo "  INSTALL_K3S_EXEC: ${INSTALL_K3S_EXEC}"
+    read -rp "按回车继续，Ctrl+C 取消..." _
+
+    curl -sfL https://get.k3s.io | sh -
+
+    echo "安装完成，请在任一 server 上执行：sudo kubectl get node"
+    echo "==== [安装 k3s agent] 结束 ===="
+}
+
+k3s_ensure_kubectl_ready() {
+    if ! k3s_command_exists kubectl; then
+        echo "未检测到 kubectl。请在 k3s server 上执行本步骤，或安装 kubectl 后再试。"
+        return 1
+    fi
+
+    export KUBECONFIG=${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}
+    if [ ! -f "${KUBECONFIG}" ]; then
+        echo "未找到 kubeconfig：${KUBECONFIG}"
+        echo "请确认你在 k3s server 上执行，或手动导出 KUBECONFIG。"
+        return 1
+    fi
+
+    return 0
+}
+
+k3s_configure_traefik_for_ingress_nodes() {
+    echo "==== [配置 Traefik：固定到入口节点 + 可选 NodePort] 开始 ===="
+    k3s_ensure_kubectl_ready || return 1
+
+    local label_key label_value service_mode nodeport_http nodeport_https add_toleration config_path
+    label_key=$(k3s_ask_with_default "入口节点标签 Key [默认 ingress]: " "ingress")
+    label_value=$(k3s_ask_with_default "入口节点标签 Value [默认 true]: " "true")
+
+    echo
+    echo "Ingress 暴露方式建议："
+    echo "  - NodePort：不占用 80/443，适合前置 Nginx/Caddy 做反代（推荐）"
+    echo "  - LoadBalancer：需要 servicelb 或云厂商 LB，可能占用 80/443"
+    if k3s_ask_yes_no "选择 NodePort 模式（推荐）？" "y"; then
+        service_mode="NodePort"
+        nodeport_http=$(k3s_ask_with_default "HTTP NodePort [默认 30080]: " "30080")
+        nodeport_https=$(k3s_ask_with_default "HTTPS NodePort [默认 30443]: " "30443")
+    else
+        service_mode="LoadBalancer"
+        nodeport_http=""
+        nodeport_https=""
+    fi
+
+    add_toleration="false"
+    if k3s_ask_yes_no "是否为 Traefik 添加 dedicated=ingress:NoSchedule 的容忍（入口节点常用污点）？" "y"; then
+        add_toleration="true"
+    fi
+
+    config_path="/var/lib/rancher/k3s/server/manifests/traefik-custom-config.yaml"
+    mkdir -p "$(dirname "${config_path}")"
+
+    if [ "${service_mode}" = "NodePort" ]; then
+        if [ "${add_toleration}" = "true" ]; then
+            cat >"${config_path}" <<EOF
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+    name: traefik
+    namespace: kube-system
+spec:
+    valuesContent: |-
+        deployment:
+            nodeSelector:
+                ${label_key}: "${label_value}"
+            tolerations:
+                - key: "dedicated"
+                  operator: "Equal"
+                  value: "ingress"
+                  effect: "NoSchedule"
+        # NodePort：避免占用 80/443，便于前置反代
+        service:
+            type: NodePort
+            spec:
+                externalTrafficPolicy: Local
+        ports:
+            web:
+                nodePort: ${nodeport_http}
+            websecure:
+                nodePort: ${nodeport_https}
+EOF
+        else
+            cat >"${config_path}" <<EOF
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+    name: traefik
+    namespace: kube-system
+spec:
+    valuesContent: |-
+        deployment:
+            nodeSelector:
+                ${label_key}: "${label_value}"
+        # NodePort：避免占用 80/443，便于前置反代
+        service:
+            type: NodePort
+            spec:
+                externalTrafficPolicy: Local
+        ports:
+            web:
+                nodePort: ${nodeport_http}
+            websecure:
+                nodePort: ${nodeport_https}
+EOF
+        fi
+    else
+        if [ "${add_toleration}" = "true" ]; then
+            cat >"${config_path}" <<EOF
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+    name: traefik
+    namespace: kube-system
+spec:
+    valuesContent: |-
+        deployment:
+            nodeSelector:
+                ${label_key}: "${label_value}"
+            tolerations:
+                - key: "dedicated"
+                  operator: "Equal"
+                  value: "ingress"
+                  effect: "NoSchedule"
+EOF
+        else
+            cat >"${config_path}" <<EOF
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata:
+    name: traefik
+    namespace: kube-system
+spec:
+    valuesContent: |-
+        deployment:
+            nodeSelector:
+                ${label_key}: "${label_value}"
+EOF
+        fi
+    fi
+
+    echo "已写入配置：${config_path}"
+    echo "正在应用配置（可能触发 traefik 自动重部署）..."
+    kubectl apply -f "${config_path}" >/dev/null
+
+    echo "等待 traefik 重新部署（可能需要 10~60 秒）..."
+    kubectl -n kube-system rollout status deploy/traefik --timeout=180s >/dev/null 2>&1 || true
+
+    echo "==== traefik Pod 分布 ===="
+    kubectl -n kube-system get pod -l app.kubernetes.io/name=traefik -o wide || true
+    echo
+    echo "==== traefik Service 信息 ===="
+    kubectl -n kube-system get svc traefik -o wide || true
+
+    if [ "${service_mode}" = "NodePort" ]; then
+        echo
+        echo "提示：你可以让前置 Nginx/Caddy 继续监听 80/443，然后按域名反代到："
+        echo "  - http  -> 入口节点IP:${nodeport_http}"
+        echo "  - https -> 入口节点IP:${nodeport_https}"
+    fi
+
+    echo "==== [配置 Traefik：固定到入口节点 + 可选 NodePort] 结束 ===="
+}
+
+k3s_deploy_nfs_dynamic_storage() {
+    echo "==== [部署 NFS 动态 StorageClass] 开始 ===="
+    k3s_ensure_kubectl_ready || return 1
+
+    local nfs_server nfs_path sc_name set_default tmp_yaml
+    nfs_server=$(k3s_ask_non_empty "请输入 NFS 服务器内网 IP: ")
+    nfs_path=$(k3s_ask_with_default "请输入 NFS 导出路径 [默认 /data/k3s]: " "/data/k3s")
+    sc_name=$(k3s_ask_with_default "StorageClass 名称 [默认 nfs-rwx]: " "nfs-rwx")
+
+    echo
+    echo "建议："
+    echo "  - NFS 动态供给适合共享文件/RWX/练习；"
+    echo "  - 数据库更推荐 local-path（RWO + 固定节点），避免 NFS 跨网延迟与一致性风险。"
+
+    set_default="false"
+    if k3s_ask_yes_no "是否把 ${sc_name} 设为默认 StorageClass？（通常不建议，默认否）" "n"; then
+        set_default="true"
+    fi
+
+    tmp_yaml="/tmp/k3s-nfs-provisioner.yaml"
+    cat >"${tmp_yaml}" <<EOF
+apiVersion: v1
+kind: Namespace
+metadata:
+    name: nfs-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+    name: nfs-provisioner
+    namespace: nfs-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+    name: nfs-provisioner-runner
+rules:
+    - apiGroups: [""]
+      resources: ["persistentvolumes"]
+      verbs: ["get", "list", "watch", "create", "delete"]
+    - apiGroups: [""]
+      resources: ["persistentvolumeclaims"]
+      verbs: ["get", "list", "watch", "update"]
+    - apiGroups: [""]
+      resources: ["events"]
+      verbs: ["create", "update", "patch"]
+    - apiGroups: ["storage.k8s.io"]
+      resources: ["storageclasses"]
+      verbs: ["get", "list", "watch"]
+    - apiGroups: [""]
+      resources: ["services", "endpoints"]
+      verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+    name: run-nfs-provisioner
+roleRef:
+    apiGroup: rbac.authorization.k8s.io
+    kind: ClusterRole
+    name: nfs-provisioner-runner
+subjects:
+    - kind: ServiceAccount
+      name: nfs-provisioner
+      namespace: nfs-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+    name: nfs-provisioner
+    namespace: nfs-system
+spec:
+    replicas: 1
+    strategy:
+        type: Recreate
+    selector:
+        matchLabels:
+            app: nfs-provisioner
+    template:
+        metadata:
+            labels:
+                app: nfs-provisioner
+        spec:
+            serviceAccountName: nfs-provisioner
+            containers:
+                - name: nfs-provisioner
+                  image: registry.k8s.io/sig-storage/nfs-subdir-external-provisioner:v4.0.2
+                  env:
+                      - name: PROVISIONER_NAME
+                        value: nfs-system/nfs-provisioner
+                      - name: NFS_SERVER
+                        value: ${nfs_server}
+                      - name: NFS_PATH
+                        value: ${nfs_path}
+                  volumeMounts:
+                      - name: nfs-root
+                        mountPath: /persistentvolumes
+            volumes:
+                - name: nfs-root
+                  nfs:
+                      server: ${nfs_server}
+                      path: ${nfs_path}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+    name: ${sc_name}
+    annotations:
+        storageclass.kubernetes.io/is-default-class: "false"
+provisioner: nfs-system/nfs-provisioner
+parameters:
+    archiveOnDelete: "true"
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+EOF
+
+    echo "正在部署 NFS 动态 StorageClass：${sc_name}"
+    kubectl apply -f "${tmp_yaml}" >/dev/null
+    kubectl -n nfs-system rollout status deploy/nfs-provisioner --timeout=180s >/dev/null 2>&1 || true
+
+    if [ "${set_default}" = "true" ]; then
+        echo "正在设置默认 StorageClass：${sc_name}"
+        local current_defaults
+        current_defaults=$(kubectl get storageclass -o jsonpath='{range .items[?(@.metadata.annotations.storageclass\.kubernetes\.io/is-default-class=="true")]}{.metadata.name}{"\n"}{end}' 2>/dev/null || true)
+        if [ -n "${current_defaults}" ]; then
+            while read -r sc; do
+                if [ -n "${sc}" ] && [ "${sc}" != "${sc_name}" ]; then
+                    kubectl patch storageclass "${sc}" -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"false"}}}' >/dev/null 2>&1 || true
+                fi
+            done <<<"${current_defaults}"
+        fi
+        kubectl patch storageclass "${sc_name}" -p '{"metadata":{"annotations":{"storageclass.kubernetes.io/is-default-class":"true"}}}' >/dev/null
+    fi
+
+    echo "==== StorageClass 列表 ===="
+    kubectl get storageclass || true
+    echo "==== [部署 NFS 动态 StorageClass] 结束 ===="
+}
+
+k3s_post_config_wizard() {
+    echo "==== [控制面后置配置向导] 开始 ===="
+    k3s_ensure_kubectl_ready || return 1
+
+    echo "==== 节点列表 ===="
+    kubectl get node -o wide || true
+
+    echo
+    if k3s_ask_yes_no "是否配置 Traefik 固定到入口节点标签（并可选 NodePort）？" "y"; then
+        k3s_configure_traefik_for_ingress_nodes
+    else
+        echo "已跳过 Traefik 配置。"
+    fi
+
+    echo
+    if k3s_ask_yes_no "是否部署 NFS 动态 StorageClass（nfs-subdir-external-provisioner）？" "y"; then
+        k3s_deploy_nfs_dynamic_storage
+    else
+        echo "已跳过 NFS 动态存储部署。"
+    fi
+
+    echo
+    echo "==== 快速检查 ===="
+    kubectl get node -o wide || true
+    kubectl get storageclass 2>/dev/null || true
+    kubectl -n kube-system get pod -o wide | head -n 80 || true
+
+    echo "==== [控制面后置配置向导] 结束 ===="
+}
+
+k3s_cluster_quick_check() {
+    echo "==== [集群快速检查] 开始 ===="
+    k3s_ensure_kubectl_ready || return 1
+    kubectl get node -o wide || true
+    echo
+    kubectl get storageclass || true
+    echo
+    kubectl -n kube-system get pod -o wide || true
+    echo "==== [集群快速检查] 结束 ===="
+}
+
+k3s_uninstall_k3s() {
+    echo "==== [卸载 k3s] 开始 ===="
+    local server_uninstall="/usr/local/bin/k3s-uninstall.sh"
+    local agent_uninstall="/usr/local/bin/k3s-agent-uninstall.sh"
+
+    if [ ! -x "${server_uninstall}" ] && [ ! -x "${agent_uninstall}" ]; then
+        echo "未找到 k3s 卸载脚本，可能未安装 k3s。"
+        return 0
+    fi
+
+    if k3s_ask_yes_no "确认卸载本机 k3s？操作不可恢复" "n"; then
+        if [ -x "${server_uninstall}" ]; then
+            echo "检测到 server 安装，将执行：${server_uninstall}"
+            "${server_uninstall}"
+        elif [ -x "${agent_uninstall}" ]; then
+            echo "检测到 agent 安装，将执行：${agent_uninstall}"
+            "${agent_uninstall}"
+        fi
+        echo "卸载完成。"
+    else
+        echo "已取消卸载。"
+    fi
+
+    echo "==== [卸载 k3s] 结束 ===="
+}
+
+k3s_show_menu() {
+    cat <<'EOF'
+========================================
+  k3s 通用部署助手（交互式）
+========================================
+请选择当前机器要执行的操作：
+
+  1) 通用初始化（所有节点建议先执行）
+  2) 配置 NFS 存储服务器（可选）
+  3) 安装 k3s server（首个控制面）
+  4) 安装 k3s server（加入已有控制面）
+  5) 安装 k3s agent（worker/入口等）
+  6) 控制面后置配置向导（Traefik 固定入口 + NFS 动态 SC）
+  7) 集群快速检查（需要 kubectl/kubeconfig）
+  8) 卸载 k3s（自动检测 server/agent）
+
+  0) 返回主菜单
+EOF
+}
+
+# k3s 模块入口
+k3s_menu() {
+    local choice=""
+
+    while true; do
+        k3s_show_menu
+        IFS= read -r -p "请输入选项编号: " choice || die "读取输入失败"
+        case "${choice}" in
+            1) k3s_prepare_common ;;
+            2) k3s_setup_nfs_server ;;
+            3) k3s_install_k3s_server_first ;;
+            4) k3s_install_k3s_server_join ;;
+            5) k3s_install_k3s_agent ;;
+            6) k3s_post_config_wizard ;;
+            7) k3s_cluster_quick_check ;;
+            8) k3s_uninstall_k3s ;;
+            0) return 0 ;;
+            *) echo "无效选项：${choice}" ;;
+        esac
+
+        echo
+        IFS= read -r -p "按回车返回菜单，或 Ctrl+C 退出..." _ || die "读取输入失败"
+    done
+}
+
+# ====================================================================
+# 模块：Realm 转发
+# ====================================================================
+
+
+# Realm 转发管理脚本
+# 官方仓库：https://github.com/zhboner/realm
+
+RL_SCRIPT_VERSION="1.0.0"
+# 定时任务需要脚本的真实落盘路径。
+# 用 bash -c "$(curl ...)" 运行时 BASH_SOURCE 不可靠，此时回退到已安装的副本。
+RL_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
+if [[ -z ${RL_SCRIPT_PATH} || ! -f ${RL_SCRIPT_PATH} ]]; then
+    if [[ -f /usr/local/bin/getscript.sh ]]; then
+        RL_SCRIPT_PATH="/usr/local/bin/getscript.sh"
+    elif [[ -f /usr/local/bin/install.sh ]]; then
+        RL_SCRIPT_PATH="/usr/local/bin/install.sh"
+    fi
+fi
+
+RL_GITHUB_REPO="zhboner/realm"
+RL_GITHUB_RELEASES="https://github.com/${RL_GITHUB_REPO}/releases"
+RL_DOWNLOAD_BASE="${RL_GITHUB_RELEASES}/latest/download"
+RL_GITHUB_API="https://api.github.com/repos/${RL_GITHUB_REPO}/releases/latest"
+
+RL_SERVICE_NAME="realm"
+RL_INIT_SYSTEM=""
+RL_TMP_DOWNLOAD_DIR=""
+
+# 路径可以在运行前用环境变量覆盖：
+#   REALM_BIN=/usr/local/bin/realm
+#   REALM_CONFIG_DIR=/etc/realm
+#   REALM_LOG_FILE=/var/log/realm.log
+#   REALM_PID_FILE=/var/run/realm.pid
+#   REALM_INIT_SYSTEM=systemd|openrc|process
+rl_resolve_paths() {
+    local home_dir="${HOME:-/tmp}"
+
+    if [[ -z "${RL_REALM_BIN:-}" ]]; then
+        if [[ ${EUID} -eq 0 ]]; then
+            RL_REALM_BIN="/usr/local/bin/realm"
+        else
+            RL_REALM_BIN="${home_dir}/.local/bin/realm"
+        fi
+    fi
+
+    if [[ -z "${RL_REALM_CONFIG_DIR:-}" ]]; then
+        if [[ ${EUID} -eq 0 ]]; then
+            RL_REALM_CONFIG_DIR="/etc/realm"
+        else
+            RL_REALM_CONFIG_DIR="${home_dir}/.config/realm"
+        fi
+    fi
+
+    RL_CONFIG_FILE="${RL_REALM_CONFIG_DIR}/config.toml"
+
+    if [[ -z "${RL_REALM_LOG_FILE:-}" ]]; then
+        if [[ ${EUID} -eq 0 ]]; then
+            RL_REALM_LOG_FILE="/var/log/realm.log"
+        else
+            RL_REALM_LOG_FILE="${home_dir}/.local/state/realm/realm.log"
+        fi
+    fi
+
+    if [[ -z "${RL_REALM_PID_FILE:-}" ]]; then
+        if [[ ${EUID} -eq 0 ]]; then
+            RL_REALM_PID_FILE="/var/run/realm.pid"
+        else
+            RL_REALM_PID_FILE="/tmp/realm-${UID}.pid"
+        fi
+    fi
+
+    RL_SYSTEMD_SERVICE_FILE="/etc/systemd/system/${RL_SERVICE_NAME}.service"
+    RL_OPENRC_SERVICE_FILE="/etc/init.d/${RL_SERVICE_NAME}"
+}
+
+# ---------- 输出工具 ----------
+
+if [[ -t 1 ]]; then
+    RL_C_RED=$'\033[31m'
+    RL_C_GREEN=$'\033[32m'
+    RL_C_YELLOW=$'\033[33m'
+    RL_C_CYAN=$'\033[36m'
+    RL_C_BOLD=$'\033[1m'
+    RL_C_RESET=$'\033[0m'
+else
+    RL_C_RED=""
+    RL_C_GREEN=""
+    RL_C_YELLOW=""
+    RL_C_CYAN=""
+    RL_C_BOLD=""
+    RL_C_RESET=""
+fi
+
+rl_info() {
+    printf '%b\n' "${RL_C_CYAN}${1}${RL_C_RESET}"
+}
+
+rl_ok() {
+    printf '%b\n' "${RL_C_GREEN}${1}${RL_C_RESET}"
+}
+
+rl_warn() {
+    printf '%b\n' "${RL_C_YELLOW}${1}${RL_C_RESET}" >&2
+}
+
+rl_err() {
+    printf '%b\n' "${RL_C_RED}错误：${1}${RL_C_RESET}" >&2
+}
+
+rl_die() {
+    rl_err "$1"
+    return 1
+}
+
+rl_log_message() {
+    local level="${1:-info}"
+    local message="${2:-}"
+    printf '[%s] [%s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${level}" "${message}"
+}
+
+rl_press_enter() {
+    printf '\n'
+    read -r -p "按回车键返回主菜单..." _ || true
+}
+
+rl_confirm() {
+    local prompt="$1"
+    local default="${2:-N}"
+    local answer
+
+    read -r -p "${prompt} [y/N]: " answer || answer=""
+    answer="${answer:-${default}}"
+
+    case "${answer}" in
+        y|Y|yes|YES) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+rl_command_exists() {
+    command -v "$1" >/dev/null 2>&1
+}
+
+rl_toml_escape() {
+    printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+# ---------- 依赖检查与安装 ----------
+
+rl_detect_package_manager() {
+    if rl_command_exists apt-get; then
+        printf 'apt'
+    elif rl_command_exists apk; then
+        printf 'apk'
+    elif rl_command_exists dnf; then
+        printf 'dnf'
+    elif rl_command_exists yum; then
+        printf 'yum'
+    elif rl_command_exists zypper; then
+        printf 'zypper'
+    else
+        printf 'unknown'
+    fi
+}
+
+rl_install_packages() {
+    local manager
+    manager="$(rl_detect_package_manager)"
+
+    case "${manager}" in
+        apt)
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+            ;;
+        apk)
+            apk add --no-cache "$@"
+            ;;
+        dnf)
+            dnf install -y "$@"
+            ;;
+        yum)
+            yum install -y "$@"
+            ;;
+        zypper)
+            zypper install -y "$@"
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rl_check_dependencies() {
+    local missing_required=()
+    local tool
+    local status=0
+
+    rl_info "运行依赖："
+    for tool in bash sed grep awk tar gzip; do
+        if rl_command_exists "${tool}"; then
+            printf '  %-10s %s已安装%s\n' "${tool}" "${RL_C_GREEN}" "${RL_C_RESET}"
+        else
+            printf '  %-10s %s缺失%s\n' "${tool}" "${RL_C_RED}" "${RL_C_RESET}"
+            missing_required+=("${tool}")
+            status=1
+        fi
+    done
+
+    rl_info "下载工具："
+    if rl_command_exists curl || rl_command_exists wget; then
+        rl_command_exists curl && printf '  %-10s %s已安装%s\n' "curl" "${RL_C_GREEN}" "${RL_C_RESET}"
+        rl_command_exists wget && printf '  %-10s %s已安装%s\n' "wget" "${RL_C_GREEN}" "${RL_C_RESET}"
+    else
+        printf '  %-10s %s缺失%s\n' "curl/wget" "${RL_C_RED}" "${RL_C_RESET}"
+        missing_required+=("curl")
+        status=1
+    fi
+
+    rl_info "Realm："
+    if rl_realm_installed; then
+        printf '  %-10s %s%s%s\n' "realm" "${RL_C_GREEN}" "$(rl_realm_version)" "${RL_C_RESET}"
+    else
+        printf '  %-10s %s未安装%s\n' "realm" "${RL_C_YELLOW}" "${RL_C_RESET}"
+        status=1
+    fi
+
+    if [[ ${#missing_required[@]} -gt 0 ]]; then
+        printf '\n'
+        rl_warn "缺少必要依赖：${missing_required[*]}"
+        if [[ ${EUID} -eq 0 ]] && (rl_command_exists apt-get || rl_command_exists apk || rl_command_exists dnf || rl_command_exists yum || rl_command_exists zypper); then
+            if rl_install_packages "${missing_required[@]}"; then
+                rl_ok "依赖已安装"
+                status=0
+            else
+                rl_err "依赖自动安装失败，请手动安装：${missing_required[*]}"
+            fi
+        else
+            rl_err "请先安装缺少的依赖后重试"
+        fi
+    fi
+
+    return "${status}"
+}
+
+rl_download_file() {
+    local url="$1"
+    local output="$2"
+
+    if rl_command_exists curl; then
+        curl -fsSL --connect-timeout 15 --retry 3 "${url}" -o "${output}"
+    elif rl_command_exists wget; then
+        wget -q --timeout=15 --tries=3 -O "${output}" "${url}"
+    else
+        rl_err "未找到 curl 或 wget，无法下载 Realm"
+        return 1
+    fi
+}
+
+rl_get_latest_version() {
+    local tag=""
+
+    if rl_command_exists curl; then
+        tag="$(curl -fsSL --connect-timeout 10 "${RL_GITHUB_API}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+    elif rl_command_exists wget; then
+        tag="$(wget -qO- --timeout=10 "${RL_GITHUB_API}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+    fi
+
+    [[ ${tag:-} =~ ^v[0-9] ]] || tag=""
+    printf '%s' "${tag}"
+}
+
+rl_realm_installed() {
+    [[ -x "${RL_REALM_BIN}" ]] || return 1
+    "${RL_REALM_BIN}" --version >/dev/null 2>&1
+}
+
+rl_realm_version() {
+    if rl_realm_installed; then
+        "${RL_REALM_BIN}" --version 2>/dev/null | head -n1 | sed 's/^Realm[[:space:]]*//'
+    else
+        printf '未安装'
+    fi
+}
+
+rl_is_musl_system() {
+    [[ -f /etc/alpine-release ]] && return 0
+    rl_command_exists ldd && ldd --version 2>&1 | grep -Eqi '(^| )musl'
+}
+
+rl_realm_asset_candidates() {
+    local arch
+    local libc="gnu"
+    local prefix
+
+    arch="$(uname -m)"
+    rl_is_musl_system && libc="musl"
+
+    case "${arch}" in
+        x86_64|amd64) prefix="x86_64" ;;
+        aarch64|arm64) prefix="aarch64" ;;
+        armv7l) prefix="armv7" ;;
+        armv6l|arm) prefix="arm" ;;
+        *)
+            rl_err "暂不支持当前架构：${arch}"
+            return 1
+            ;;
+    esac
+
+    if [[ "${prefix}" == "armv7" || "${prefix}" == "arm" ]]; then
+        libc="gnueabihf"
+        printf '%s\n' "realm-${prefix}-unknown-linux-${libc}.tar.gz"
+        printf '%s\n' "realm-${prefix}-unknown-linux-musl.tar.gz"
+        return 0
+    fi
+
+    if [[ "${libc}" == "musl" ]]; then
+        printf '%s\n' "realm-${prefix}-unknown-linux-musl.tar.gz"
+        printf '%s\n' "realm-${prefix}-unknown-linux-gnu.tar.gz"
+    else
+        printf '%s\n' "realm-${prefix}-unknown-linux-gnu.tar.gz"
+        printf '%s\n' "realm-${prefix}-unknown-linux-gnu-glibc2.28.tar.gz"
+        printf '%s\n' "realm-${prefix}-unknown-linux-musl.tar.gz"
+    fi
+}
+
+# ---------- Realm 安装 ----------
+
+rl_install_realm() {
+    local latest
+    local candidate
+    local download_url
+    local archive
+    local tmp_dir
+    local extracted
+    local verify_error
+    local was_active=0
+
+    latest="$(rl_get_latest_version)"
+    if [[ -n "${latest}" ]]; then
+        rl_info "检测到 Realm 最新版本：${latest}"
+    else
+        rl_warn "未能读取 GitHub 最新版本号，将直接使用 latest 下载地址"
+    fi
+
+    tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/realm-download.XXXXXX")"
+    RL_TMP_DOWNLOAD_DIR="${tmp_dir}"
+    trap 'rm -rf "${TMP_DOWNLOAD_DIR}"; TMP_DOWNLOAD_DIR=""' RETURN
+
+    local found_binary=""
+    while read -r candidate; do
+        [[ -n "${candidate}" ]] || continue
+        download_url="${RL_DOWNLOAD_BASE}/${candidate}"
+        archive="${tmp_dir}/${candidate}"
+
+        rl_info "下载：${download_url}"
+        if ! rl_download_file "${download_url}" "${archive}"; then
+            rl_warn "下载失败，尝试下一个安装包：${candidate}"
+            rm -f "${archive}"
+            continue
+        fi
+
+        if ! tar -xzf "${archive}" -C "${tmp_dir}"; then
+            rl_warn "解压失败：${candidate}"
+            rm -f "${archive}"
+            continue
+        fi
+
+        rm -f "${archive}"
+        extracted="$(find "${tmp_dir}" -type f -name realm -perm -u+x 2>/dev/null | head -n1)"
+        if [[ -z "${extracted}" ]]; then
+            rl_warn "安装包中未找到 realm 可执行文件：${candidate}"
+            continue
+        fi
+
+        if ! verify_error="$("${extracted}" --version 2>&1)"; then
+            rl_warn "二进制不可用：${verify_error}"
+            continue
+        fi
+
+        found_binary="${extracted}"
+        break
+    done < <(rl_realm_asset_candidates)
+
+    if [[ -z "${found_binary}" ]]; then
+        rl_err "Realm 下载或安装失败，请检查网络后重试"
+        return 1
+    fi
+
+    if [[ -e "${RL_REALM_BIN}" ]]; then
+        cp -a "${RL_REALM_BIN}" "${tmp_dir}/realm.old" 2>/dev/null || true
+    fi
+
+    rl_service_is_active && was_active=1
+    if [[ ${was_active} -eq 1 ]]; then
+        rl_info "正在停止旧服务以完成更新..."
+        rl_service_stop >/dev/null 2>&1 || true
+    fi
+
+    mkdir -p "$(dirname "${RL_REALM_BIN}")"
+    install -m 0755 "${found_binary}" "${RL_REALM_BIN}"
+
+    rl_ensure_config_file
+    rl_install_service_unit
+
+    if [[ ${was_active} -eq 1 ]]; then
+        if rl_service_start >/dev/null 2>&1; then
+            rl_ok "更新完成，服务已重新启动"
+        else
+            rl_warn "Realm 已更新，但服务重启失败，请检查日志"
+        fi
+    else
+        rl_ok "安装完成：${RL_REALM_BIN}"
+        printf '当前版本：%s\n' "$(rl_realm_version)"
+    fi
+}
+
+rl_ensure_config_file() {
+    local log_dir
+    local log_path
+
+    mkdir -p "${RL_REALM_CONFIG_DIR}" || { rl_err "无法创建配置目录：${RL_REALM_CONFIG_DIR}"; return 1; }
+    log_dir="$(dirname "${RL_REALM_LOG_FILE}")"
+    mkdir -p "${log_dir}" || { rl_err "无法创建日志目录：${log_dir}"; return 1; }
+    log_path="$(rl_toml_escape "${RL_REALM_LOG_FILE}")"
+
+    if [[ ! -s "${RL_CONFIG_FILE}" ]]; then
+        cat >"${RL_CONFIG_FILE}" <<EOF
+[log]
+level = "info"
+output = "${log_path}"
+
+[network]
+use_udp = false
+EOF
+        rl_ok "已创建配置文件：${RL_CONFIG_FILE}"
+    fi
+}
+
+# ---------- 初始化系统 ----------
+
+rl_detect_init_system() {
+    if [[ -n "${REALM_INIT_SYSTEM:-}" ]]; then
+        RL_INIT_SYSTEM="${REALM_INIT_SYSTEM}"
+        return
+    fi
+
+    if rl_command_exists systemctl; then
+        local pid1
+        pid1="$(ps -p 1 -o comm= 2>/dev/null | tr -d '[:space:]')"
+        if [[ "${pid1}" == "systemd" ]] && systemctl is-system-running >/dev/null 2>&1; then
+            RL_INIT_SYSTEM="systemd"
+            return
+        fi
+    fi
+
+    if rl_command_exists rc-service && rl_command_exists rc-update; then
+        RL_INIT_SYSTEM="openrc"
+        return
+    fi
+
+    RL_INIT_SYSTEM="process"
+}
+
+rl_write_systemd_service() {
+    local user_line=""
+    [[ ${EUID} -eq 0 ]] && user_line="User=root"
+
+    cat >"${RL_SYSTEMD_SERVICE_FILE}" <<EOF
+[Unit]
+Description=Realm Forwarding Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+${user_line}
+ExecStart=${RL_REALM_BIN} -c ${RL_CONFIG_FILE}
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=10s
+LimitNOFILE=1048576
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    chmod 0644 "${RL_SYSTEMD_SERVICE_FILE}"
+}
+
+rl_write_openrc_service() {
+    cat >"${RL_OPENRC_SERVICE_FILE}" <<EOF
+#!/sbin/openrc-run
+name="Realm Forwarding Service"
+description="Realm relay service"
+command="${RL_REALM_BIN}"
+command_args="-c ${RL_CONFIG_FILE}"
+pidfile="${RL_REALM_PID_FILE}"
+command_background="true"
+output_log="${RL_REALM_LOG_FILE}"
+error_log="${RL_REALM_LOG_FILE}"
+EOF
+    chmod 0755 "${RL_OPENRC_SERVICE_FILE}"
+}
+
+rl_install_service_unit() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd)
+            rl_write_systemd_service
+            systemctl daemon-reload || rl_warn "systemd 配置重载失败"
+            systemctl enable "${RL_SERVICE_NAME}" >/dev/null 2>&1 || rl_warn "服务自启动设置失败"
+            ;;
+        openrc)
+            rl_write_openrc_service
+            rc-update add "${RL_SERVICE_NAME}" default >/dev/null 2>&1 || rl_warn "服务自启动设置失败"
+            ;;
+        process)
+            ;;
+        *)
+            rl_warn "无法识别初始化系统，将使用进程方式管理服务"
+            RL_INIT_SYSTEM="process"
+            ;;
+    esac
+}
+
+rl_service_daemon_reload() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd) systemctl daemon-reload || rl_warn "systemd 配置重载失败" ;;
+        openrc|process) : ;;
+    esac
+}
+
+rl_service_enable() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd) systemctl enable "${RL_SERVICE_NAME}" >/dev/null 2>&1 ;;
+        openrc) rc-update add "${RL_SERVICE_NAME}" default >/dev/null 2>&1 ;;
+        process) : ;;
+    esac
+}
+
+rl_service_disable() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd) systemctl disable "${RL_SERVICE_NAME}" >/dev/null 2>&1 ;;
+        openrc) rc-update del "${RL_SERVICE_NAME}" default >/dev/null 2>&1 ;;
+        process) : ;;
+    esac
+}
+
+rl_process_pids() {
+    local pid
+    local candidate
+    local cmdline
+
+    if [[ -f "${RL_REALM_PID_FILE}" ]]; then
+        pid="$(tr -d '[:space:]' <"${RL_REALM_PID_FILE}" 2>/dev/null)"
+        if [[ ${pid:-} =~ ^[0-9]+$ ]] && kill -0 "${pid}" 2>/dev/null; then
+            cmdline="$(tr '\0' ' ' </proc/${pid}/cmdline 2>/dev/null)"
+            if [[ "${cmdline}" == *"${RL_REALM_BIN}"* && "${cmdline}" == *"${RL_CONFIG_FILE}"* ]]; then
+                printf '%s\n' "${pid}"
+                return
+            fi
+        fi
+    fi
+
+    if rl_command_exists pgrep; then
+        while read -r candidate; do
+            [[ -n "${candidate}" ]] || continue
+            cmdline="$(tr '\0' ' ' </proc/${candidate}/cmdline 2>/dev/null)"
+            if [[ "${cmdline}" == *"${RL_REALM_BIN}"* && "${cmdline}" == *"${RL_CONFIG_FILE}"* ]]; then
+                printf '%s\n' "${candidate}"
+            fi
+        done < <(pgrep -f "${RL_CONFIG_FILE}" 2>/dev/null)
+    fi
+}
+
+rl_process_start() {
+    local pid
+    local count=0
+
+    pid="$(rl_process_pids | head -n1)"
+    if [[ -n "${pid}" ]]; then
+        rl_ok "Realm 已在运行，PID：${pid}"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "${RL_REALM_LOG_FILE}")" "$(dirname "${RL_REALM_PID_FILE}")"
+    nohup "${RL_REALM_BIN}" -c "${RL_CONFIG_FILE}" >>"${RL_REALM_LOG_FILE}" 2>&1 &
+    pid=$!
+    printf '%s\n' "${pid}" >"${RL_REALM_PID_FILE}"
+
+    while [[ ${count} -lt 20 ]]; do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            wait "${pid}" 2>/dev/null || true
+            rm -f "${RL_REALM_PID_FILE}"
+            rl_err "Realm 启动失败，日志尾部："
+            tail -n 20 "${RL_REALM_LOG_FILE}" 2>/dev/null || true
+            return 1
+        fi
+        sleep 0.1
+        count=$((count + 1))
+    done
+
+    rl_ok "Realm 已启动，PID：${pid}"
+}
+
+rl_process_stop() {
+    local pids=()
+    local pid
+    local count
+    mapfile -t pids < <(rl_process_pids)
+
+    if [[ ${#pids[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    for pid in "${pids[@]}"; do
+        kill -TERM "${pid}" 2>/dev/null || true
+    done
+
+    count=0
+    while [[ ${count} -lt 50 ]]; do
+        mapfile -t pids < <(rl_process_pids)
+        [[ ${#pids[@]} -eq 0 ]] && break
+        sleep 0.1
+        count=$((count + 1))
+    done
+
+    mapfile -t pids < <(rl_process_pids)
+    for pid in "${pids[@]}"; do
+        kill -KILL "${pid}" 2>/dev/null || true
+    done
+
+    rm -f "${RL_REALM_PID_FILE}"
+}
+
+rl_service_is_active() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd)
+            systemctl is-active --quiet "${RL_SERVICE_NAME}"
+            ;;
+        openrc)
+            rc-service "${RL_SERVICE_NAME}" status >/dev/null 2>&1
+            ;;
+        process)
+            [[ -n "$(rl_process_pids | head -n1)" ]]
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+rl_service_start() {
+    if ! rl_validate_config; then
+        rl_err "配置验证失败，服务未启动"
+        return 1
+    fi
+
+    case "${RL_INIT_SYSTEM}" in
+        systemd)
+            rl_install_service_unit >/dev/null 2>&1 || true
+            rl_service_daemon_reload
+            rl_service_enable
+            systemctl start "${RL_SERVICE_NAME}"
+            ;;
+        openrc)
+            rl_install_service_unit >/dev/null 2>&1 || true
+            rl_service_enable
+            rc-service "${RL_SERVICE_NAME}" start
+            ;;
+        process)
+            rl_process_start
+            ;;
+        *)
+            rl_err "不支持的服务管理方式"
+            return 1
+            ;;
+    esac
+}
+
+rl_service_stop() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd)
+            systemctl stop "${RL_SERVICE_NAME}"
+            ;;
+        openrc)
+            rc-service "${RL_SERVICE_NAME}" stop
+            ;;
+        process)
+            rl_process_stop
+            ;;
+        *)
+            rl_err "不支持的服务管理方式"
+            return 1
+            ;;
+    esac
+}
+
+rl_service_restart() {
+    case "${RL_INIT_SYSTEM}" in
+        systemd)
+            rl_service_daemon_reload
+            systemctl restart "${RL_SERVICE_NAME}"
+            ;;
+        openrc)
+            rc-service "${RL_SERVICE_NAME}" restart
+            ;;
+        process)
+            rl_process_stop
+            rl_process_start
+            ;;
+        *)
+            rl_err "不支持的服务管理方式"
+            return 1
+            ;;
+    esac
+}
+
+rl_service_status() {
+    if ! rl_realm_installed; then
+        printf '未安装'
+    elif rl_service_is_active; then
+        printf '运行中'
+    else
+        printf '已停止'
+    fi
+}
+
+rl_validate_config() {
+    local config_file="${1:-${CONFIG_FILE}}"
+
+    if [[ "${REALM_SKIP_CONFIG_TEST:-0}" == "1" ]]; then
+        return 0
+    fi
+
+    if ! rl_realm_installed; then
+        return 1
+    fi
+
+    if [[ ! -s "${config_file}" ]]; then
+        return 0
+    fi
+
+    local tmp_log
+    local pid
+    local rc=0
+    local i
+    tmp_log="$(mktemp "${TMPDIR:-/tmp}/realm-validate.XXXXXX")"
+
+    "${RL_REALM_BIN}" -c "${config_file}" >"${tmp_log}" 2>&1 &
+    pid=$!
+
+    for ((i=0; i<20; i++)); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            wait "${pid}" 2>/dev/null
+            rc=$?
+            break
+        fi
+        sleep 0.1
+    done
+
+    if kill -0 "${pid}" 2>/dev/null; then
+        kill -TERM "${pid}" 2>/dev/null || true
+        wait "${pid}" 2>/dev/null || true
+        rm -f "${tmp_log}"
+        return 0
+    fi
+
+    if [[ ${rc} -eq 0 ]]; then
+        rm -f "${tmp_log}"
+        return 0
+    fi
+
+    rl_warn "Realm 配置或运行检查失败："
+    tail -n 30 "${tmp_log}" 2>/dev/null || true
+    rm -f "${tmp_log}"
+    return 1
+}
+
+# ---------- 配置与规则 ----------
+
+rl_port_from_address() {
+    local address="$1"
+
+    if [[ "${address}" =~ ^\[[^]]+\]:([0-9]+)$ ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "${address##*:}"
+    fi
+}
+
+rl_validate_port() {
+    local value="$1"
+    local port
+
+    [[ "${value}" =~ ^[0-9]{1,5}$ ]] || {
+        rl_err "端口必须是 1-65535 的整数，当前为：${value}"
+        return 1
+    }
+
+    port=$((10#${value}))
+    [[ "${port}" -ge 1 && "${port}" -le 65535 ]] || {
+        rl_err "端口必须是 1-65535，当前为：${value}"
+        return 1
+    }
+
+    printf '%s' "${port}"
+}
+
+rl_validate_listen_ip() {
+    local value="$1"
+
+    if [[ "${value}" =~ ^\[([^]]+)\]$ ]]; then
+        value="${BASH_REMATCH[1]}"
+    fi
+    [[ -n "${value}" ]] || {
+        rl_err "监听 IP 不能为空"
+        return 1
+    }
+    [[ "${value}" != *[][\\\;\"]* ]] || {
+        rl_err "监听 IP 格式无效：${value}"
+        return 1
+    }
+    [[ "${value}" =~ ^[0-9A-Fa-f:.]+$ ]] || {
+        rl_err "监听 IP 仅支持 IPv4 或 IPv6，例如 0.0.0.0、127.0.0.1、::"
+        return 1
+    }
+
+    printf '%s' "${value}"
+}
+
+rl_validate_remote_host() {
+    local value="$1"
+
+    if [[ "${value}" =~ ^\[([^]]+)\]$ ]]; then
+        value="${BASH_REMATCH[1]}"
+    fi
+    [[ -n "${value}" ]] || {
+        rl_err "目标 IP/域名不能为空"
+        return 1
+    }
+    [[ "${value}" =~ ^[A-Za-z0-9._:-]+$ ]] || {
+        rl_err "目标 IP/域名格式无效：${value}"
+        return 1
+    }
+
+    printf '%s' "${value}"
+}
+
+rl_format_host_port() {
+    local host="$1"
+    local port="$2"
+
+    if [[ "${host}" =~ ^\[([^]]+)\]$ ]]; then
+        host="${BASH_REMATCH[1]}"
+    fi
+
+    if [[ "${host}" == *:* ]]; then
+        printf '[%s]:%s' "${host}" "${port}"
+    else
+        printf '%s:%s' "${host}" "${port}"
+    fi
+}
+
+rl_validate_ws_path() {
+    local value="$1"
+
+    [[ "${value}" == /* ]] || {
+        rl_err "WebSocket 路径必须以 / 开头"
+        return 1
+    }
+    [[ "${value}" != *[\\\;\"]* ]] || {
+        rl_err "WebSocket 路径不能包含反斜杠、分号或双引号"
+        return 1
+    }
+}
+
+rl_validate_cert_path() {
+    local value="$1"
+    local label="${2:-文件}"
+
+    [[ "${value}" == /* ]] || {
+        rl_err "${label} 请填写绝对路径"
+        return 1
+    }
+    [[ -f "${value}" ]] || {
+        rl_err "${label}不存在：${value}"
+        return 1
+    }
+    [[ "${value}" != *\;* ]] || {
+        rl_err "${label}路径不能包含分号"
+        return 1
+    }
+}
+
+rl_host_from_address() {
+    local address="$1"
+
+    if [[ "${address}" =~ ^\[([^]]+)\]: ]]; then
+        printf '%s' "${BASH_REMATCH[1]}"
+    else
+        printf '%s' "${address%:*}"
+    fi
+}
+
+rl_check_port_available() {
+    local port="$1"
+    local bound
+
+    if rl_command_exists ss; then
+        if bound="$(ss -H -tuln 2>/dev/null | awk '{print $5}' | sed -E 's/.*:([0-9]+)$/\1/' | grep -x "${port}" | head -n1)"; then
+            rl_err "本机端口 ${port} 已被占用"
+            return 1
+        fi
+    elif rl_command_exists lsof; then
+        if lsof -iTCP:"${port}" -sTCP:LISTEN -P -n >/dev/null 2>&1; then
+            rl_err "本机端口 ${port} 已被占用"
+            return 1
+        fi
+    fi
+
+    return 0
+}
+
+rl_count_rules() {
+    if [[ ! -f "${RL_CONFIG_FILE}" ]]; then
+        printf '0'
+        return
+    fi
+    grep -c '^\[\[endpoints\]\]' "${RL_CONFIG_FILE}" 2>/dev/null || true
+}
+
+rl_get_rule_field() {
+    local index="$1"
+    local field="$2"
+
+    awk -v n="${index}" -v key="${field}" '
+        BEGIN { count = 0; in_block = 0 }
+        /^\[\[endpoints\]\]/ {
+            count++
+            in_block = (count == n)
+            next
+        }
+        in_block && $1 == key {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*/, "", line)
+            if (line ~ /^"/) {
+                sub(/^"/, "", line)
+                sub(/".*$/, "", line)
+            }
+            print line
+        }
+    ' "${RL_CONFIG_FILE}"
+}
+
+rl_describe_rule() {
+    local listen_transport="$1"
+    local remote_transport="$2"
+    local network="$3"
+
+    if [[ "${network}" == *"no_tcp = true"* ]]; then
+        printf 'UDP 明文'
+        return
+    fi
+
+    if [[ "${network}" == *"use_udp = true"* ]]; then
+        printf 'TCP+UDP 明文'
+        return
+    fi
+
+    if [[ "${listen_transport}" == *"ws"* && "${listen_transport}" == *"tls"* ]]; then
+        printf 'WSS 服务端（加密）'
+        return
+    fi
+    if [[ "${remote_transport}" == *"ws"* && "${remote_transport}" == *"tls"* ]]; then
+        printf 'WSS 客户端（加密）'
+        return
+    fi
+    if [[ "${listen_transport}" == *"ws"* ]]; then
+        printf 'WS 服务端（明文）'
+        return
+    fi
+    if [[ "${remote_transport}" == *"ws"* ]]; then
+        printf 'WS 客户端（明文）'
+        return
+    fi
+    if [[ "${listen_transport}" == *"tls"* ]]; then
+        printf 'TLS 服务端（加密）'
+        return
+    fi
+    if [[ "${remote_transport}" == *"tls"* ]]; then
+        printf 'TLS 客户端（加密）'
+        return
+    fi
+
+    printf 'TCP 明文'
+}
+
+rl_list_rules() {
+    local total
+    local i
+    local listen
+    local remote
+    local listen_transport
+    local remote_transport
+    local network
+    local description
+
+    total="$(rl_count_rules)"
+    if [[ "${total}" == "0" ]]; then
+        rl_info "当前没有转发规则"
+        return
+    fi
+
+    printf '\n'
+    printf '%s%-5s %-28s %-28s %s%s\n' "${RL_C_BOLD}" "序号" "监听地址" "目标地址" "类型" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------------------------------------------------------"
+
+    for ((i=1; i<=total; i++)); do
+        listen="$(rl_get_rule_field "${i}" "listen" || true)"
+        remote="$(rl_get_rule_field "${i}" "remote" || true)"
+        listen_transport="$(rl_get_rule_field "${i}" "listen_transport" || true)"
+        remote_transport="$(rl_get_rule_field "${i}" "remote_transport" || true)"
+        network="$(rl_get_rule_field "${i}" "network" || true)"
+        description="$(rl_describe_rule "${listen_transport}" "${remote_transport}" "${network}")"
+
+        printf '%-5s %-28s %-28s %s\n' "${i}" "${listen}" "${remote}" "${description}"
+    done
+}
+
+rl_add_forward_rule() {
+    local listen=""
+    local remote=""
+    local listen_ip=""
+    local listen_port=""
+    local remote_host=""
+    local remote_port=""
+    local mode=""
+    local side=""
+    local transport=""
+    local listen_transport=""
+    local remote_transport=""
+    local network_line="network = { use_udp = false }"
+    local ws_host=""
+    local ws_path="/"
+    local cert_mode=""
+    local cert_file=""
+    local key_file=""
+    local insecure=""
+    local backup
+
+    rl_info "添加转发规则"
+    printf '%s\n' "-------------------------------------------------------------"
+
+    listen_ip="$(rl_ask_valid "本机监听 IP（IPv4 或 IPv6）" rl_validate_listen_ip "0.0.0.0")" || return 0
+    listen_port="$(rl_ask_valid "本机监听端口" rl_validate_port "8080")" || return 0
+    remote_host="$(rl_ask_valid "目标 IP/域名" rl_validate_remote_host "127.0.0.1")" || return 0
+    remote_port="$(rl_ask_valid "目标端口" rl_validate_port "80")" || return 0
+
+    listen="$(rl_format_host_port "${listen_ip}" "${listen_port}")"
+    remote="$(rl_format_host_port "${remote_host}" "${remote_port}")"
+
+    if grep -Fq "listen = \"${listen}\"" "${RL_CONFIG_FILE}" 2>/dev/null; then
+        rl_err "监听地址 ${listen} 已存在，不能重复添加"
+        return 0
+    fi
+    rl_check_port_available "${listen_port}" || return 0
+
+    printf '\n%s\n' "选择传输类型："
+    printf '  %s1%s. TCP 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '  %s2%s. UDP 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '  %s3%s. TCP+UDP 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '  %s4%s. WS WebSocket 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '  %s5%s. WSS WebSocket 加密\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '  %s6%s. TLS 加密\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    read -r -p "请选择 [1-6]，默认 1： " mode || mode=""
+    mode="${mode:-1}"
+
+    case "${mode}" in
+        1)
+            network_line="network = { use_udp = false }"
+            ;;
+        2)
+            network_line="network = { no_tcp = true, use_udp = true }"
+            ;;
+        3)
+            network_line="network = { use_udp = true }"
+            ;;
+        4|5|6)
+            network_line="network = { use_udp = false }"
+            printf '\n%s\n' "选择本机在链路中的角色："
+            printf '  %s1%s. 服务端：本机监听并接收 WebSocket/TLS 连接\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+            printf '  %s2%s. 客户端：本机主动连接远端 Realm\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+            read -r -p "请选择 [1-2]，默认 1： " side || side=""
+            side="${side:-1}"
+            [[ "${side}" == "1" || "${side}" == "2" ]] || {
+                rl_err "角色选择无效"
+                return 0
+            }
+
+            ws_host="$(rl_host_from_address "${remote}")"
+            if [[ "${mode}" == "4" || "${mode}" == "5" ]]; then
+                ws_host="$(rl_ask_valid "WebSocket Host，通常填域名" rl_validate_ws_host "${ws_host}")" || return 0
+                ws_path="$(rl_ask_valid "WebSocket 路径" rl_validate_ws_path "/")" || return 0
+            else
+                ws_host="$(rl_ask_valid "TLS 域名/SNI/自签名名称" rl_validate_ws_host "${ws_host}")" || return 0
+            fi
+
+            if [[ "${mode}" == "5" && "${side}" == "1" ]] || [[ "${mode}" == "6" && "${side}" == "1" ]]; then
+                printf '\n%s\n' "服务端证书："
+                printf '  %s1%s. 自动生成自签名证书\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+                printf '  %s2%s. 使用现有证书和私钥\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+                read -r -p "请选择 [1-2]，默认 1： " cert_mode || cert_mode=""
+                cert_mode="${cert_mode:-1}"
+                if [[ "${cert_mode}" == "2" ]]; then
+                    cert_file="$(rl_ask_valid "证书文件绝对路径（PEM）" rl_validate_cert_path "")" || return 0
+                    key_file="$(rl_ask_valid "私钥文件绝对路径（PEM）" rl_validate_cert_path "")" || return 0
+                elif [[ "${cert_mode}" != "1" ]]; then
+                    rl_err "证书模式选择无效"
+                    return 0
+                fi
+            elif [[ "${mode}" == "5" || "${mode}" == "6" ]]; then
+                if rl_confirm "跳过证书校验（自签名证书或测试环境请选择是）" "N"; then
+                    insecure=";insecure"
+                else
+                    insecure=""
+                fi
+            fi
+
+            if [[ "${mode}" == "4" || "${mode}" == "5" ]]; then
+                transport="ws;host=${ws_host};path=${ws_path}"
+                if [[ "${mode}" == "5" ]]; then
+                    transport+=";tls"
+                    if [[ "${side}" == "1" ]]; then
+                        if [[ "${cert_mode}" == "2" ]]; then
+                            transport+=";cert=${cert_file};key=${key_file}"
+                        else
+                            transport+=";servername=${ws_host}"
+                        fi
+                    else
+                        transport+=";sni=${ws_host}${insecure}"
+                    fi
+                fi
+            else
+                transport="tls"
+                if [[ "${side}" == "1" ]]; then
+                    if [[ "${cert_mode}" == "2" ]]; then
+                        transport+=";cert=${cert_file};key=${key_file}"
+                    else
+                        transport+=";servername=${ws_host}"
+                    fi
+                else
+                    transport+=";sni=${ws_host}${insecure}"
+                fi
+            fi
+
+            if [[ "${side}" == "1" ]]; then
+                listen_transport="${transport}"
+            else
+                remote_transport="${transport}"
+            fi
+            ;;
+        *)
+            rl_err "传输类型选择无效"
+            return 0
+            ;;
+    esac
+
+    backup="${RL_CONFIG_FILE}.bak.$$"
+    cp -a "${RL_CONFIG_FILE}" "${backup}" 2>/dev/null || rl_ensure_config_file
+
+    {
+        printf '\n[[endpoints]]\n'
+        printf 'listen = "%s"\n' "$(rl_toml_escape "${listen}")"
+        printf 'remote = "%s"\n' "$(rl_toml_escape "${remote}")"
+        [[ -n "${listen_transport}" ]] && printf 'listen_transport = "%s"\n' "$(rl_toml_escape "${listen_transport}")"
+        [[ -n "${remote_transport}" ]] && printf 'remote_transport = "%s"\n' "$(rl_toml_escape "${remote_transport}")"
+        printf '%s\n' "${network_line}"
+    } >>"${RL_CONFIG_FILE}"
+
+    if rl_validate_config; then
+        rm -f "${backup}"
+        rl_ok "规则已添加：${listen} -> ${remote}"
+        rl_list_rules
+        if rl_service_is_active; then
+            rl_info "服务正在运行，正在应用新规则..."
+            if rl_service_restart >/dev/null 2>&1; then
+                rl_ok "服务重启成功"
+            else
+                rl_warn "规则已写入，但服务重启失败，请查看日志"
+            fi
+        fi
+    else
+        cp -a "${backup}" "${RL_CONFIG_FILE}"
+        rm -f "${backup}"
+        rl_err "规则验证失败，已撤销本次修改"
+    fi
+}
+
+rl_validate_ws_host() {
+    local value="$1"
+
+    [[ -n "${value}" ]] || {
+        rl_err "Host/域名不能为空"
+        return 1
+    }
+    [[ "${value}" =~ ^[A-Za-z0-9._:-]+$ ]] || {
+        rl_err "Host/域名格式无效：${value}"
+        return 1
+    }
+}
+
+rl_ask_valid() {
+    local prompt="$1"
+    local validator="$2"
+    local default="$3"
+    local value
+    local validated
+    local attempts=0
+
+    while true; do
+        printf '%s' "${RL_C_CYAN}${prompt}${RL_C_RESET}" >&2
+        if [[ -n "${default}" ]]; then
+            printf ' [默认 %s]' "${default}" >&2
+        fi
+        printf '：' >&2
+        if ! read -r -e value; then
+            printf '\n' >&2
+            return 1
+        fi
+        value="${value%$'\r'}"
+        [[ -n "${value}" ]] || value="${default}"
+
+        if validated="$("${validator}" "${value}")"; then
+            if [[ -n "${validated}" ]]; then
+                value="${validated}"
+            fi
+            printf '%s\n' "${value}"
+            return 0
+        fi
+
+        attempts=$((attempts + 1))
+        if [[ ${attempts} -ge 3 ]]; then
+            rl_err "连续输入错误 3 次，已返回主菜单"
+            return 1
+        fi
+    done
+}
+
+rl_delete_forward_rule() {
+    local total
+    local choice
+    local backup
+
+    total="$(rl_count_rules)"
+    if [[ "${total}" == "0" ]]; then
+        rl_info "当前没有可删除的规则"
+        return
+    fi
+
+    rl_list_rules
+    printf '\n'
+    read -r -p "请输入要删除的规则序号，输入 0 取消： " choice || choice="0"
+    choice="${choice:-0}"
+
+    [[ "${choice}" == "0" ]] && return
+    if [[ ! "${choice}" =~ ^[0-9]+$ ]] || [[ "${choice}" -lt 1 || "${choice}" -gt "${total}" ]]; then
+        rl_err "序号无效：${choice}"
+        return
+    fi
+
+    backup="${RL_CONFIG_FILE}.bak.$$"
+    cp -a "${RL_CONFIG_FILE}" "${backup}"
+    awk -v target="${choice}" '
+        BEGIN { count = 0; skip = 0 }
+        /^\[\[endpoints\]\]/ {
+            count++
+            skip = (count == target)
+            if (!skip) print
+            next
+        }
+        !skip { print }
+    ' "${RL_CONFIG_FILE}" >"${backup}.new"
+
+    if rl_validate_config "${backup}.new" >/dev/null 2>&1; then
+        mv -f "${backup}.new" "${RL_CONFIG_FILE}"
+        rm -f "${backup}"
+    else
+        rm -f "${backup}.new"
+        rl_err "删除后的配置验证失败，操作已取消"
+        rm -f "${backup}"
+        return
+    fi
+
+    rl_ok "规则已删除"
+    rl_list_rules
+    if rl_service_is_active; then
+        rl_info "服务正在运行，正在应用变更..."
+        rl_service_restart >/dev/null 2>&1 || rl_warn "服务重启失败，请查看日志"
+    fi
+}
+
+# ---------- 定时任务 ----------
+
+rl_cron_guard_command() {
+    if rl_command_exists flock; then
+        printf 'flock -n /tmp/realm-forward-guard.lock %s %s realm guard >> /tmp/realm-forward-cron.log 2>&1' \
+            "\"$(command -v bash)\"" "\"${RL_SCRIPT_PATH}\""
+    else
+        printf '%s %s realm guard >> /tmp/realm-forward-cron.log 2>&1' \
+            "\"$(command -v bash)\"" "\"${RL_SCRIPT_PATH}\""
+    fi
+}
+
+rl_cron_update_command() {
+    if rl_command_exists flock; then
+        printf 'flock -n /tmp/realm-forward-update.lock %s %s realm update >> /tmp/realm-forward-update.log 2>&1' \
+            "\"$(command -v bash)\"" "\"${RL_SCRIPT_PATH}\""
+    else
+        printf '%s %s realm update >> /tmp/realm-forward-update.log 2>&1' \
+            "\"$(command -v bash)\"" "\"${RL_SCRIPT_PATH}\""
+    fi
+}
+
+rl_cron_block() {
+    crontab -l 2>/dev/null | sed -n '/^# BEGIN realm-forward-manager$/,/^# END realm-forward-manager$/p'
+}
+
+rl_cron_save_block() {
+    local block="$1"
+    local base
+    local content
+
+    base="$(crontab -l 2>/dev/null | sed '/^# BEGIN realm-forward-manager$/,/^# END realm-forward-manager$/d' | sed '/^[[:space:]]*$/d')"
+    if [[ -n "${block}" ]]; then
+        content="$(printf '%s\n\n# BEGIN realm-forward-manager\n%s\n# END realm-forward-manager\n' "${base}" "${block}")"
+    else
+        content="${base}"
+    fi
+
+    if [[ -z "${content}" ]]; then
+        crontab -r 2>/dev/null || true
+    else
+        printf '%s\n' "${content}" | crontab -
+    fi
+}
+
+rl_cron_replace_line() {
+    local kind="$1"
+    local new_line="$2"
+    local old_block
+    local filtered
+    local final_block
+
+    old_block="$(rl_cron_block)"
+    filtered="$(printf '%s\n' "${old_block}" | sed '/^# BEGIN realm-forward-manager$/d; /^# END realm-forward-manager$/d' | sed '/^[[:space:]]*$/d' | grep -v " ${kind} " || true)"
+    if [[ -n "${new_line}" ]]; then
+        final_block="$(printf '%s\n%s\n' "${filtered}" "${new_line}" | sed '/^[[:space:]]*$/d')"
+    else
+        final_block="${filtered}"
+    fi
+
+    rl_cron_save_block "${final_block}"
+}
+
+rl_add_guard_cron() {
+    local interval
+    local command
+
+    rl_command_exists crontab || {
+        rl_err "当前系统未安装 crontab，无法管理定时任务"
+        return
+    }
+
+    read -r -p "健康检查间隔分钟数（1-60），默认 5： " interval || interval=""
+    interval="${interval:-5}"
+    [[ "${interval}" =~ ^[0-9]+$ && "${interval}" -ge 1 && "${interval}" -le 60 ]] || {
+        rl_err "间隔必须是 1-60 的整数"
+        return
+    }
+
+    command="$(rl_cron_guard_command)"
+    rl_cron_replace_line "guard" "*/${interval} * * * * ${command}"
+    rl_ok "已添加服务健康检查任务，每 ${interval} 分钟检查一次"
+}
+
+rl_add_update_cron() {
+    rl_command_exists crontab || {
+        rl_err "当前系统未安装 crontab，无法管理定时任务"
+        return
+    }
+
+    command="$(rl_cron_update_command)"
+    rl_cron_replace_line "update" "0 4 * * * ${command}"
+    rl_ok "已添加每日 04:00 Realm 更新任务"
+}
+
+rl_remove_guard_cron() {
+    rl_cron_replace_line "guard" ""
+    rl_ok "服务健康检查任务已删除"
+}
+
+rl_remove_update_cron() {
+    rl_cron_replace_line "update" ""
+    rl_ok "每日更新任务已删除"
+}
+
+rl_view_cron() {
+    local block
+    block="$(rl_cron_block)"
+
+    if [[ -z "${block}" ]]; then
+        rl_info "当前没有由本脚本添加的定时任务"
+    else
+        printf '\n%s\n' "${block}"
+    fi
+}
+
+rl_cron_management() {
+    while true; do
+        clear
+        rl_info "定时任务管理"
+        printf '%s\n' "-------------------------------------------------------------"
+        printf '  %s1%s. 添加服务自动重启任务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+        printf '  %s2%s. 添加每日 Realm 更新任务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+        printf '  %s3%s. 查看定时任务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+        printf '  %s4%s. 删除自动重启任务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+        printf '  %s5%s. 删除每日更新任务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+        printf '  %s0%s. 返回主菜单\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+
+        local choice
+        read -r -p "请选择 [0-5]： " choice || choice="0"
+
+        case "${choice}" in
+            1) rl_add_guard_cron ;;
+            2) rl_add_update_cron ;;
+            3) rl_view_cron ;;
+            4) rl_remove_guard_cron ;;
+            5) rl_remove_update_cron ;;
+            0) return ;;
+            *) rl_err "选择无效" ;;
+        esac
+
+        rl_press_enter
+    done
+}
+
+# ---------- 日志 ----------
+
+rl_view_logs() {
+    if [[ "${RL_INIT_SYSTEM}" == "systemd" ]] && rl_command_exists journalctl; then
+        journalctl -u "${RL_SERVICE_NAME}" -n 100 --no-pager
+    else
+        rl_info "日志文件：${RL_REALM_LOG_FILE}"
+        if [[ -f "${RL_REALM_LOG_FILE}" ]]; then
+            tail -n 100 "${RL_REALM_LOG_FILE}"
+        else
+            rl_info "暂无日志"
+        fi
+    fi
+}
+
+# ---------- 卸载 ----------
+
+rl_uninstall_realm() {
+    if ! rl_confirm "确定完全卸载 Realm（包括配置、日志、服务和定时任务）？" "N"; then
+        return
+    fi
+
+    rl_service_stop >/dev/null 2>&1 || true
+    rl_service_disable >/dev/null 2>&1 || true
+
+    if [[ ${EUID} -ne 0 && "${RL_INIT_SYSTEM}" != "process" ]]; then
+        rl_warn "当前不是 root，系统服务文件可能无法删除，已跳过系统服务清理"
+    else
+        case "${RL_INIT_SYSTEM}" in
+            systemd)
+                rm -f "${RL_SYSTEMD_SERVICE_FILE}"
+                systemctl daemon-reload || rl_warn "systemd 配置重载失败"
+                ;;
+            openrc)
+                rm -f "${RL_OPENRC_SERVICE_FILE}"
+                ;;
+        esac
+    fi
+
+    if rl_command_exists crontab; then
+        rl_cron_save_block "" || true
+    fi
+
+    rm -f "${RL_REALM_BIN}"
+    rm -f "${RL_REALM_PID_FILE}"
+    rm -f "${RL_REALM_LOG_FILE}"
+    rm -f "${RL_CONFIG_FILE}" "${RL_CONFIG_FILE}.bak."* 2>/dev/null || true
+    rmdir "${RL_REALM_CONFIG_DIR}" 2>/dev/null || true
+
+    rl_ok "Realm 已完全卸载，本管理脚本已保留"
+}
+
+# ---------- 菜单 ----------
+
+rl_show_menu() {
+    clear
+    printf '%s\n' "============================================="
+    printf '%s Realm 转发管理脚本 v%s %s\n' "${RL_C_BOLD}" "${RL_SCRIPT_VERSION}" "${RL_C_RESET}"
+    printf '%s\n' "============================================="
+    printf ' 程序：%s\n' "$(rl_realm_version)"
+    printf ' 服务：%s\n' "$(rl_service_status)"
+    printf ' 规则：%s 条\n' "$(rl_count_rules)"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s1%s. 安装/更新 Realm\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s2%s. 添加转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s3%s. 查看转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s4%s. 删除转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s5%s. 启动服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s6%s. 停止服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s7%s. 重启服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s8%s. 定时任务管理\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s9%s. 查看日志\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s10%s. 完全卸载\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "---------------------------------------------"
+    printf ' %s0%s. 退出脚本\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf '%s\n' "============================================="
+}
+
+rl_dispatch_command() {
+    case "${1:-menu}" in
+        help|-h|--help)
+            rl_usage
+            return
+            ;;
+    esac
+
+    rl_resolve_paths
+    rl_detect_init_system
+
+    case "${1:-menu}" in
+        check)
+            rl_check_dependencies
+            ;;
+        install|update)
+            rl_check_dependencies
+            rl_install_realm
+            ;;
+        show)
+            if ! rl_realm_installed; then
+                rl_err "Realm 未安装"
+                exit 1
+            fi
+            rl_list_rules
+            ;;
+        run)
+            if ! rl_realm_installed; then
+                rl_err "Realm 未安装，请从主菜单选择第 1 项安装"
+                exit 1
+            fi
+            rl_ensure_config_file
+            rl_install_service_unit
+            rl_service_start
+            ;;
+        guard)
+            if ! rl_realm_installed; then
+                rl_log_message "warn" "guard: Realm 未安装"
+                exit 0
+            fi
+            if rl_service_is_active; then
+                exit 0
+            fi
+            rl_log_message "warn" "guard: Realm 服务未运行，尝试重启"
+            if rl_service_start; then
+                rl_log_message "info" "guard: Realm 服务已恢复"
+            else
+                rl_log_message "error" "guard: Realm 服务恢复失败"
+                exit 1
+            fi
+            ;;
+        *)
+            rl_usage >&2
+            exit 1
+            ;;
+    esac
+}
+
+rl_usage() {
+    cat <<'EOF'
+用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]
+
+不带参数或使用 menu 时进入交互菜单。
+该子命令主要供 cron 守护/更新任务调用。
+
+常用环境变量：
+  REALM_BIN               Realm 可执行文件路径
+  REALM_CONFIG_DIR        配置目录
+  REALM_LOG_FILE          日志文件路径
+  REALM_PID_FILE          进程管理 PID 文件
+  REALM_INIT_SYSTEM       systemd / openrc / process
+  REALM_SKIP_CONFIG_TEST  设为 1 时跳过启动前配置测试
+EOF
+}
+
+rl_bootstrap() {
+    rl_resolve_paths
+    rl_detect_init_system
+
+    rl_info "正在检查依赖..."
+    if ! rl_check_dependencies; then
+        if ! rl_command_exists curl && ! rl_command_exists wget; then
+            rl_err "缺少下载工具，无法自动安装 Realm"
+            return 1
+        fi
+    fi
+
+    if ! rl_realm_installed; then
+        rl_warn "Realm 未安装，请从主菜单选择第 1 项手动安装"
+    else
+        rl_ensure_config_file || return 1
+        rl_install_service_unit || return 1
+    fi
+}
+
+# realm 模块入口
+rl_menu() {
+    local choice=""
+
+    rl_bootstrap || return 0
+
+    while true; do
+        rl_show_menu
+        IFS= read -r -p "请选择 [0-10]： " choice || choice="0"
+
+        case "${choice}" in
+            1) rl_install_realm ;;
+            2) rl_add_forward_rule ;;
+            3) rl_list_rules ;;
+            4) rl_delete_forward_rule ;;
+            5)
+                if ! rl_realm_installed; then
+                    rl_err "Realm 未安装，请先选择第 1 项安装"
+                elif rl_service_is_active; then
+                    rl_warn "Realm 服务已在运行"
+                elif ! rl_service_start; then
+                    rl_err "服务启动失败"
+                fi
+                ;;
+            6)
+                if rl_service_is_active; then
+                    rl_service_stop && rl_ok "Realm 服务已停止"
+                else
+                    rl_warn "Realm 服务未运行"
+                fi
+                ;;
+            7)
+                if ! rl_realm_installed; then
+                    rl_err "Realm 未安装，请先选择第 1 项安装"
+                elif rl_service_restart; then
+                    rl_ok "Realm 服务已重启"
+                else
+                    rl_err "服务重启失败"
+                fi
+                ;;
+            8) rl_cron_management ;;
+            9) rl_view_logs ;;
+            10) rl_uninstall_realm ;;
+            0)
+                printf '\n'
+                rl_ok "已返回主菜单"
+                return 0
+                ;;
+            *) rl_err "选择无效：${choice}" ;;
+        esac
+
+        [[ "${choice}" == "8" ]] || rl_press_enter
+    done
+}
+
 # ====================================================================
 # 模块注册
 # ====================================================================
 
 register_module "easytier" "EasyTier 组网（客户端 / 服务端）" et_menu
 register_module "certbot" "Certbot 证书管理" cb_menu
+register_module "k3s" "k3s 集群部署（server / agent / NFS / Traefik）" k3s_menu
+register_module "realm" "Realm 端口转发（规则 / 守护 / 更新）" rl_menu
 
 # ====================================================================
 # 主程序
@@ -1415,6 +3881,9 @@ usage() {
 
 参数:
   域名           可选，Certbot 模块生成证书时的默认域名
+
+子命令（供 Realm 定时任务使用，一般无需手动执行）:
+  realm check|install|update|show|run|guard
 
 模块:
 EOF
@@ -1434,6 +3903,13 @@ parse_args() {
             --version)
                 printf '%s %s\n' "${SCRIPT_NAME}" "${SCRIPT_VERSION}"
                 exit 0
+                ;;
+            realm)
+                # Realm 的非交互子命令，供 cron 守护/更新任务调用
+                shift
+                require_root
+                rl_dispatch_command "${1:-menu}"
+                exit $?
                 ;;
             -*)
                 die "未知选项：$1（使用 --help 查看用法）"

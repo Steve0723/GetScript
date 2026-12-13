@@ -4,6 +4,8 @@
 
 - **EasyTier**：客户端 / 服务端一键安装，服务端可选部署 Web 控制台
 - **Certbot**：证书申请、查看与删除（Debian/Ubuntu）
+- **k3s**：集群部署（server / agent / NFS 存储 / Traefik 配置）
+- **Realm**：端口转发（规则管理 / 守护 / 自动更新）
 
 ## 一键安装
 
@@ -39,6 +41,8 @@ sudo bash install.sh --version
 脚本版本：1.0.0
  1) EasyTier 组网（客户端 / 服务端）
  2) Certbot 证书管理
+ 3) k3s 集群部署（server / agent / NFS / Traefik）
+ 4) Realm 端口转发（规则 / 守护 / 更新）
  0) 退出
 ==============================================
 ```
@@ -195,6 +199,69 @@ docker compose -f /opt/easytier/docker-compose.yml logs -f easytier-web
 - 当前使用 Cloudflare Global API Key，建议条件允许时换成权限受限的 API Token
 - 部署 Web 控制台后请立即修改 `admin` / `user` 默认密码
 
+## k3s 模块
+
+子菜单：
+
+- `1` 通用初始化（关闭 swap、装基础工具、开启桥接转发）
+- `2` 配置 NFS 存储服务器
+- `3` 安装 k3s server（首个控制面）
+- `4` 安装 k3s server（加入已有控制面）
+- `5` 安装 k3s agent
+- `6` 控制面后置配置向导（Traefik 固定入口 + NFS 动态 StorageClass）
+- `7` 集群快速检查
+- `8` 卸载 k3s
+- `0` 返回主菜单
+
+注意：
+
+- 多控制面使用 embedded etcd，对网络延迟敏感，建议控制面节点同地域
+- 首个控制面安装时会显示集群 TOKEN，**请妥善保存**，后续节点加入需要它
+- 安装过程通过官方脚本 `curl -sfL https://get.k3s.io | sh -` 完成
+- 可选国内镜像源（`INSTALL_K3S_MIRROR=cn`）
+
+## Realm 模块
+
+子菜单：
+
+- `1` 安装/更新 Realm
+- `2` 添加转发规则
+- `3` 查看转发规则
+- `4` 删除转发规则
+- `5` 启动服务 / `6` 停止服务 / `7` 重启服务
+- `8` 定时任务管理（自动重启守护、每日更新）
+- `9` 查看日志
+- `10` 完全卸载
+- `0` 返回主菜单
+
+环境变量：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `REALM_BIN` | `/usr/local/bin/realm` | Realm 可执行文件路径 |
+| `REALM_CONFIG_DIR` | `/etc/realm` | 配置目录 |
+| `REALM_LOG_FILE` | `/var/log/realm.log` | 日志文件路径 |
+| `REALM_PID_FILE` | `/var/run/realm.pid` | PID 文件 |
+| `REALM_INIT_SYSTEM` | 自动检测 | `systemd` / `openrc` / `process` |
+| `REALM_SKIP_CONFIG_TEST` | 未设置 | 设为 `1` 跳过启动前配置测试 |
+
+### 定时任务与子命令
+
+定时任务（守护/更新）会调用脚本自身，合并后通过 `realm` 子命令触发：
+
+```bash
+sudo bash install.sh realm guard    # 守护：服务异常时自动重启
+sudo bash install.sh realm update   # 更新：拉取最新版本
+sudo bash install.sh realm check    # 检查依赖
+```
+
+**重要**：定时任务需要脚本的真实落盘路径。如果用 `bash -c "$(curl ...)"` 方式运行，脚本会回退查找 `/usr/local/bin/getscript.sh` 或 `/usr/local/bin/install.sh`。添加定时任务前，建议先把脚本保存到固定位置：
+
+```bash
+sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o /usr/local/bin/getscript.sh
+sudo chmod +x /usr/local/bin/getscript.sh
+```
+
 ## 新增模块
 
 1. 编写模块函数，统一使用模块前缀（如 `xx_`），避免重名；
@@ -210,10 +277,11 @@ register_module "xxx" "显示名称" xx_menu
 ## 目录结构
 
 ```
-install.sh    合并后的脚本（公共内核 + 各模块）
-README.md     本文档
-LICENSE       MIT 许可证
-.gitignore    Git 忽略规则
+install.sh      合并后的脚本（公共内核 + 各模块）
+README.md       本文档
+LICENSE         MIT 许可证
+.gitignore      Git 忽略规则
+.gitattributes  固定 shell 脚本为 LF 换行
 ```
 
 ## 许可证
@@ -224,4 +292,6 @@ LICENSE       MIT 许可证
 
 - EasyTier 部分来自 [Steve0723/easytier-installer](https://github.com/Steve0723/easytier-installer) v1.3.1，新增 Web 控制台支持
 - Certbot 部分来自 [Steve0723/certbot-installer](https://github.com/Steve0723/certbot-installer)
+- k3s 部分来自 [Steve0723/k3s-install-script](https://github.com/Steve0723/k3s-install-script)
+- Realm 部分来自 [Steve0723/realm-forward](https://github.com/Steve0723/realm-forward)
 - Web 控制台参数参考 [EasyTier 官方文档](https://easytier.cn/guide/network/web-console.html)
