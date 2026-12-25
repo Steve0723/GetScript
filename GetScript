@@ -21,7 +21,7 @@
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.1.0"
+SCRIPT_VERSION="1.1.1"
 SCRIPT_NAME="GetScript"
 
 # 自更新地址：可用环境变量 GETSCRIPT_UPDATE_URL / GETSCRIPT_UPDATE_MIRROR 覆盖
@@ -3111,7 +3111,7 @@ rl_install_realm() {
 
     tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/realm-download.XXXXXX")"
     RL_TMP_DOWNLOAD_DIR="${tmp_dir}"
-    trap 'rm -rf "${TMP_DOWNLOAD_DIR}"; TMP_DOWNLOAD_DIR=""' RETURN
+    trap 'rm -rf "${RL_TMP_DOWNLOAD_DIR:-}"; RL_TMP_DOWNLOAD_DIR=""; trap - RETURN' RETURN
 
     local found_binary=""
     while read -r candidate; do
@@ -3493,7 +3493,7 @@ rl_service_status() {
 }
 
 rl_validate_config() {
-    local config_file="${1:-${CONFIG_FILE}}"
+    local config_file="${1:-${RL_CONFIG_FILE}}"
 
     if [[ "${REALM_SKIP_CONFIG_TEST:-0}" == "1" ]]; then
         return 0
