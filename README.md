@@ -11,33 +11,45 @@
 脚本约 160KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
-sudo bash install.sh
+curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o GetScript
+sudo bash GetScript
 ```
 
 没有 `curl` 时：
 
 ```bash
-wget -qO install.sh https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh
-sudo bash install.sh
+wget -qO GetScript https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript
+sudo bash GetScript
 ```
 
-建议装到固定路径（Realm 定时任务需要脚本的真实落盘路径）：
+建议装到固定路径（Realm 定时任务需要脚本的真实落盘路径，也方便自更新）：
 
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o /usr/local/bin/getscript.sh
-sudo chmod +x /usr/local/bin/getscript.sh
-sudo bash /usr/local/bin/getscript.sh
+sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o /usr/local/bin/GetScript
+sudo chmod +x /usr/local/bin/GetScript
+sudo bash /usr/local/bin/GetScript
 ```
 
 可选参数：
 
 ```bash
-sudo bash install.sh example.com   # 预填 Certbot 域名
-sudo bash install.sh --lang en     # 英文界面（等同 --lang=zh|en）
-sudo bash install.sh --help
-sudo bash install.sh --version
+sudo bash GetScript example.com   # 预填 Certbot 域名
+sudo bash GetScript --lang en     # 英文界面（等同 --lang=zh|en）
+sudo bash GetScript --update      # 从 GitHub 更新脚本自身
+sudo bash GetScript --help
+sudo bash GetScript --version
 ```
+
+## 脚本自更新
+
+无需每次从 GitHub 手动重新下载，脚本可以直接更新自己：
+
+- 主菜单选择「更新脚本（从 GitHub 拉取最新版）」，或执行 `sudo bash GetScript --update`
+- 流程：下载最新脚本 → 校验（`bash -n` 与 `SCRIPT_VERSION` 标记）→ 内容一致则提示已是最新 → 确认后原子替换当前脚本文件
+- 当前运行的进程不受影响，**重新运行脚本后新版本生效**
+- 默认从 `raw.githubusercontent.com` 拉取，失败时自动回退到 jsDelivr 镜像；可用环境变量覆盖：
+  - `GETSCRIPT_UPDATE_URL`：自定义更新地址（如自己的镜像）
+  - `GETSCRIPT_UPDATE_MIRROR`：自定义备用镜像（设为空字符串 `GETSCRIPT_UPDATE_MIRROR=` 可关闭回退）
 
 ## 界面语言
 
@@ -59,10 +71,11 @@ sudo bash install.sh --version
 
 ```
 ================ 安装管理程序 ================
-脚本版本：1.0.0
+脚本版本：1.1.0
  1) EasyTier 组网（客户端 / 服务端）
  2) Certbot 证书管理
  3) Realm 端口转发（规则 / 守护 / 更新）
+ 4) 更新脚本（从 GitHub 拉取最新版）
  0) 退出
 ==============================================
 ```
@@ -298,7 +311,7 @@ Web 控制台数据（账号、数据库 `et.db`）保存在 `/opt/easytier-web`
 sudo env \
   EASYTIER_VERSION=v2.6.4 \
   EASYTIER_ARCH=x86_64 \
-  bash install.sh
+  bash GetScript
 ```
 
 ### 查看状态
@@ -322,13 +335,13 @@ docker compose -f /opt/easytier/docker-compose.yml logs -f easytier-web
 
 菜单选择 `7`，再选择客户端或服务端。
 
-- **客户端**：读取本机 `easytier-core --version` 与 GitHub 最新版本比对，版本一致时直接提示无需升级；确认后停止服务、替换 `/usr/bin` 下的二进制并重启服务。**不改动 systemd 服务文件**，CLI 组网与控制台接入两种模式都适用。安装失败时会尝试把原服务拉起来再报错。
-- **服务端**：Compose 中固定使用 `easytier/easytier:latest`，升级即 `pull` 最新镜像后 `up -d --remove-orphans` 重建容器；`/etc/easytier` 与 `/opt/easytier-web` 中的数据保留。
+- **客户端**：读取本机 `easytier-core --version` 与 GitHub 最新版本比对，版本一致时直接提示无需升级；确认后**不停止服务**，下载并原子替换 `/usr/bin` 下的二进制，最后通过 `systemd-run`（无 `systemd-run` 时回退 `setsid`）延迟在后台重启服务。因此通过 EasyTier 隧道 SSH 连接时，升级过程中断线或 5 秒后重启导致 SSH 断开都不会中断升级，重连后用 `easytier-core --version` 确认版本即可。**不改动 systemd 服务文件**，CLI 组网与控制台接入两种模式都适用。
+- **服务端**：Compose 中固定使用 `easytier/easytier:latest`，升级前会先把 Web 控制台数据库 `/opt/easytier-web/et.db`（含 `-wal`/`-shm`）备份为 `et.db.bak.<时间戳>`（2.7+ 控制台升级会执行数据库迁移），随后 `pull` 最新镜像并 `up -d --remove-orphans` 重建容器；`/etc/easytier` 与 `/opt/easytier-web` 中的数据保留。
 
 回退客户端版本：
 
 ```bash
-sudo env EASYTIER_VERSION=v2.6.4 bash install.sh   # 重新走一遍客户端安装
+sudo env EASYTIER_VERSION=v2.6.4 bash GetScript   # 重新走一遍客户端安装
 ```
 
 ### 卸载
@@ -403,19 +416,19 @@ sudo env EASYTIER_VERSION=v2.6.4 bash install.sh   # 重新走一遍客户端安
 定时任务（守护/更新）会调用脚本自身，合并后通过 `realm` 子命令触发：
 
 ```bash
-sudo bash install.sh realm guard    # 守护：服务异常时自动重启
-sudo bash install.sh realm update   # 更新：拉取最新版本
-sudo bash install.sh realm check    # 检查依赖
+sudo bash GetScript realm guard    # 守护：服务异常时自动重启
+sudo bash GetScript realm update   # 更新：拉取最新版本
+sudo bash GetScript realm check    # 检查依赖
 ```
 
 **重要**：定时任务需要脚本的真实落盘路径。添加定时任务前，请先把脚本保存到固定位置（这也是推荐的安装方式）：
 
 ```bash
-sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o /usr/local/bin/getscript.sh
-sudo chmod +x /usr/local/bin/getscript.sh
+sudo curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o /usr/local/bin/GetScript
+sudo chmod +x /usr/local/bin/GetScript
 ```
 
-脚本会自动识别自身路径；若无法识别，会回退查找 `/usr/local/bin/getscript.sh` 或 `/usr/local/bin/install.sh`。
+脚本会自动识别自身路径；若无法识别，会回退查找 `/usr/local/bin/GetScript`、`/usr/local/bin/getscript.sh` 或 `/usr/local/bin/install.sh`（兼容旧安装）。
 
 ## 新增模块
 
@@ -434,7 +447,7 @@ register_module "xxx" "显示名称" xx_menu
 ## 目录结构
 
 ```
-install.sh      合并后的脚本（公共内核 + 各模块）
+GetScript       合并后的脚本（公共内核 + 各模块）
 README.md       本文档
 LICENSE         MIT 许可证
 .gitignore      Git 忽略规则

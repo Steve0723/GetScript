@@ -7,8 +7,11 @@
 #
 # 运行（脚本约 160KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
-#   curl -fsSL <raw-url>/install.sh -o install.sh
-#   sudo bash install.sh
+#   curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o GetScript
+#   sudo bash GetScript
+#
+# 自更新（无需每次手动重新下载）：
+#   sudo bash GetScript --update   或主菜单选择「更新脚本」
 #
 # 新增模块步骤：
 #   1. 编写模块函数，统一使用模块前缀（如 xx_xxx），避免与现有函数重名；
@@ -18,8 +21,15 @@
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.0.0"
-SCRIPT_NAME="install.sh"
+SCRIPT_VERSION="1.1.0"
+SCRIPT_NAME="GetScript"
+
+# 自更新地址：可用环境变量 GETSCRIPT_UPDATE_URL / GETSCRIPT_UPDATE_MIRROR 覆盖
+GETSCRIPT_UPDATE_URL="${GETSCRIPT_UPDATE_URL:-https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript}"
+GETSCRIPT_UPDATE_MIRROR="${GETSCRIPT_UPDATE_MIRROR:-https://cdn.jsdelivr.net/gh/Steve0723/GetScript@main/GetScript}"
+
+# 当前脚本的真实落盘路径（用于自更新替换自身）
+GETSCRIPT_SELF_PATH="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
 
 CURL_BIN=""
 WGET_BIN=""
@@ -100,6 +110,94 @@ install_system_packages() {
     fi
 
     log "系统依赖安装完成"
+}
+
+# 下载文件到指定路径（自更新使用），成功返回 0
+getscript_download() {
+    local url="$1"
+    local output="$2"
+
+    if [[ -n ${CURL_BIN} ]]; then
+        "${CURL_BIN}" -fL --retry 3 --connect-timeout 15 -o "${output}" "${url}"
+    else
+        "${WGET_BIN}" -q --timeout=15 --tries=3 -O "${output}" "${url}"
+    fi
+}
+
+# 脚本自更新：下载最新脚本、校验后原子替换当前脚本文件，重新运行后生效
+getscript_update_script() {
+    local self_path="${GETSCRIPT_SELF_PATH:-}"
+    local self_dir=""
+    local self_base=""
+    local tmp_file=""
+    local target_tmp=""
+    local new_version=""
+    local confirm=""
+
+    if [[ -z ${self_path} || ! -f ${self_path} ]]; then
+        die "未找到当前脚本路径，无法自动替换，请手动下载覆盖"
+    fi
+
+    if ! detect_download_tool; then
+        die "未找到下载工具（curl 或 wget），无法更新脚本"
+    fi
+
+    printf '\n脚本更新信息：\n'
+    printf '  当前版本：%s\n' "${SCRIPT_VERSION}"
+    printf '  脚本位置：%s\n' "${self_path}"
+    printf '  更新地址：%s\n\n' "${GETSCRIPT_UPDATE_URL}"
+
+    tmp_file="$(mktemp "${TMPDIR:-/tmp}/GetScript.XXXXXX")" || die "创建临时文件失败"
+
+    log "正在下载最新脚本"
+    if ! getscript_download "${GETSCRIPT_UPDATE_URL}" "${tmp_file}"; then
+        if [[ -z ${GETSCRIPT_UPDATE_MIRROR} || ${GETSCRIPT_UPDATE_MIRROR} == "${GETSCRIPT_UPDATE_URL}" ]] \
+            || ! getscript_download "${GETSCRIPT_UPDATE_MIRROR}" "${tmp_file}"; then
+            rm -f "${tmp_file}"
+            die "下载脚本失败，请检查网络后重试"
+        fi
+    fi
+
+    if [[ ! -s ${tmp_file} ]] \
+        || ! grep -q '^SCRIPT_VERSION=' "${tmp_file}" 2>/dev/null \
+        || ! bash -n "${tmp_file}" >/dev/null 2>&1; then
+        rm -f "${tmp_file}"
+        die "下载的文件不是有效的 GetScript 脚本，已中止更新"
+    fi
+
+    if cmp -s "${tmp_file}" "${self_path}"; then
+        rm -f "${tmp_file}"
+        log "脚本已是最新版本，无需更新"
+        return 0
+    fi
+
+    new_version="$(sed -n 's/^SCRIPT_VERSION="\(.*\)"$/\1/p' "${tmp_file}" | head -n 1)"
+    printf '  最新版本：%s\n' "${new_version:-未知}"
+
+    read -r -p "确认更新脚本？[y/N] " confirm || die "读取输入失败"
+    if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
+        rm -f "${tmp_file}"
+        log "已取消更新"
+        return 0
+    fi
+
+    self_dir="$(dirname "${self_path}")"
+    self_base="$(basename "${self_path}")"
+    target_tmp="${self_dir}/.${self_base}.new.$$"
+
+    if ! install -m 0755 "${tmp_file}" "${target_tmp}" 2>/dev/null; then
+        rm -f "${tmp_file}" "${target_tmp}"
+        die "写入新脚本失败，未改动当前脚本"
+    fi
+
+    if ! mv -f "${target_tmp}" "${self_path}" 2>/dev/null; then
+        rm -f "${tmp_file}" "${target_tmp}"
+        die "替换脚本失败，未改动当前脚本"
+    fi
+
+    rm -f "${tmp_file}"
+    log "脚本已更新，请重新运行脚本以使用新版本"
+    printf '请重新运行：sudo bash %s\n' "${self_path}"
 }
 
 # ====================================================================
@@ -518,18 +616,37 @@ Realm 端口转发（规则 / 守护 / 更新）	Realm port forwarding (rules / 
 ================ 安装管理程序 ================	================ Install Manager ================
 脚本版本：%s\n	Script version: %s\n
  0) 退出	 0) Exit
+更新脚本（从 GitHub 拉取最新版）	Update script (pull the latest version from GitHub)
+\n脚本更新信息：\n	\nScript update info:\n
+  脚本位置：%s\n	  Script path:    %s\n
+  更新地址：%s\n\n	  Update URL:     %s\n\n
+  最新版本：%s\n	  Latest version: %s\n
+确认更新脚本？[y/N] 	Update the script? [y/N] 
+已取消更新	Update cancelled
+正在下载最新脚本	Downloading the latest script
+下载脚本失败，请检查网络后重试	Failed to download the script, check the network and retry
+下载的文件不是有效的 GetScript 脚本，已中止更新	The downloaded file is not a valid GetScript script, update aborted
+脚本已是最新版本，无需更新	The script is already up to date, no update needed
+创建临时文件失败	Failed to create temporary file
+未找到当前脚本路径，无法自动替换，请手动下载覆盖	Current script path not found; cannot replace automatically, download and overwrite it manually
+未找到下载工具（curl 或 wget），无法更新脚本	No download tool (curl or wget) found, cannot update the script
+写入新脚本失败，未改动当前脚本	Failed to write the new script; the current script was not changed
+替换脚本失败，未改动当前脚本	Failed to replace the script; the current script was not changed
+脚本已更新，请重新运行脚本以使用新版本	Script updated; re-run the script to use the new version
+请重新运行：sudo bash %s\n	Re-run: sudo bash %s\n
 已退出安装管理程序	Exited the install manager
 请输入 0 或 1-%d。\n	Please enter 0 or 1-%d.\n
 用法: sudo bash %s [选项] [域名]\n	Usage: sudo bash %s [options] [domain]\n
 选项:\n	Options:\n
   -h, --help     显示本帮助\n	  -h, --help     Show this help\n
   --version      显示脚本版本\n	  --version      Show script version\n
+  --update       更新本脚本到最新版本\n	  --update       Update this script to the latest version\n
   --lang zh|en   界面语言 / interface language\n	  --lang zh|en   Interface language\n
 参数:\n	Arguments:\n
   域名           可选，Certbot 模块生成证书时的默认域名\n	  domain         Optional, default domain used by the Certbot module\n
 子命令（供 Realm 定时任务使用，一般无需手动执行）:\n	Subcommands (for Realm cron jobs, usually not needed manually):\n
 模块:\n	Modules:\n
-用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]\n	Usage: sudo bash install.sh realm [check|install|update|show|run|guard|help]\n
+用法：sudo bash %s realm [check|install|update|show|run|guard|help]\n	Usage: sudo bash %s realm [check|install|update|show|run|guard|help]\n
 不带参数或使用 menu 时进入交互菜单。\n	Without arguments, or with "menu", the interactive menu is shown.\n
 该子命令主要供 cron 守护/更新任务调用。\n	This subcommand is mainly called by cron watchdog/update jobs.\n
 常用环境变量：\n	Common environment variables:\n
@@ -2651,7 +2768,9 @@ RL_SCRIPT_VERSION="1.0.0"
 # 若脚本不是从真实文件启动（如被管道或 bash -c 传入），回退到已安装的副本。
 RL_SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
 if [[ -z ${RL_SCRIPT_PATH} || ! -f ${RL_SCRIPT_PATH} ]]; then
-    if [[ -f /usr/local/bin/getscript.sh ]]; then
+    if [[ -f /usr/local/bin/GetScript ]]; then
+        RL_SCRIPT_PATH="/usr/local/bin/GetScript"
+    elif [[ -f /usr/local/bin/getscript.sh ]]; then
         RL_SCRIPT_PATH="/usr/local/bin/getscript.sh"
     elif [[ -f /usr/local/bin/install.sh ]]; then
         RL_SCRIPT_PATH="/usr/local/bin/install.sh"
@@ -4233,7 +4352,7 @@ rl_dispatch_command() {
 }
 
 rl_usage() {
-    printf '用法：sudo bash install.sh realm [check|install|update|show|run|guard|help]\n'
+    printf '用法：sudo bash %s realm [check|install|update|show|run|guard|help]\n' "${SCRIPT_NAME}"
     printf '\n'
     printf '不带参数或使用 menu 时进入交互菜单。\n'
     printf '该子命令主要供 cron 守护/更新任务调用。\n'
@@ -4340,6 +4459,7 @@ usage() {
     printf '选项:\n'
     printf '  -h, --help     显示本帮助\n'
     printf '  --version      显示脚本版本\n'
+    printf '  --update       更新本脚本到最新版本\n'
     printf '  --lang zh|en   界面语言 / interface language\n'
     printf '\n'
     printf '参数:\n'
@@ -4364,6 +4484,11 @@ parse_args() {
                 ;;
             --version)
                 printf '%s %s\n' "${SCRIPT_NAME}" "${SCRIPT_VERSION}"
+                exit 0
+                ;;
+            --update)
+                require_root
+                getscript_update_script
                 exit 0
                 ;;
             --lang)
@@ -4400,6 +4525,9 @@ parse_args() {
 main_menu() {
     local choice=""
     local index=0
+    local update_choice=0
+
+    update_choice=$(( ${#MODULE_IDS[@]} + 1 ))
 
     while true; do
         printf '\n%s\n' "================ 安装管理程序 ================"
@@ -4407,14 +4535,20 @@ main_menu() {
         for index in "${!MODULE_IDS[@]}"; do
             printf ' %d) %s\n' "$((index + 1))" "${MODULE_LABELS[index]}"
         done
+        printf ' %d) %s\n' "${update_choice}" "更新脚本（从 GitHub 拉取最新版）"
         printf '%s\n' " 0) 退出"
         printf '%s\n' "=============================================="
 
-        IFS= read -r -p "请选择操作 [0-${#MODULE_IDS[@]}]：" choice || die "读取输入失败"
+        IFS= read -r -p "请选择操作 [0-${update_choice}]：" choice || die "读取输入失败"
 
         if [[ ${choice} == "0" ]]; then
             log "已退出安装管理程序"
             exit 0
+        fi
+
+        if [[ ${choice} == "${update_choice}" ]]; then
+            getscript_update_script
+            continue
         fi
 
         if [[ ${choice} =~ ^[0-9]+$ ]] \
@@ -4422,7 +4556,7 @@ main_menu() {
             index=$((10#${choice} - 1))
             "${MODULE_ENTRIES[index]}"
         else
-            printf '请输入 0 或 1-%d。\n' "${#MODULE_IDS[@]}" >&2
+            printf '请输入 0 或 1-%d。\n' "${update_choice}" >&2
         fi
     done
 }
