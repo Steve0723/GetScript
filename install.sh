@@ -5,7 +5,7 @@
 #   - Certbot 模块（来自 Steve0723/certbot-installer）
 #   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 运行（脚本约 155KB，超过 Linux 单参数上限约 128KB，
+# 运行（脚本约 160KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
 #   curl -fsSL <raw-url>/install.sh -o install.sh
 #   sudo bash install.sh
@@ -252,6 +252,17 @@ EasyTier 服务端卸载完成	EasyTier server uninstalled
 升级失败，尝试恢复原服务	Upgrade failed, trying to restore the previous service
 EasyTier 客户端升级失败，请检查网络后重试	EasyTier client upgrade failed, please check the network and retry
 重启 EasyTier 服务	Restarting the EasyTier service
+正在下载并替换二进制文件，期间服务保持运行	Downloading and replacing binaries while the service stays running
+EasyTier 客户端升级失败，服务未受影响，请检查网络后重试	EasyTier client upgrade failed; the service was not affected, check the network and retry
+EasyTier 服务将在后台延迟重启：若你正通过 EasyTier 隧道 SSH 连接，当前会话会断开，服务重启后请稍等重连	The EasyTier service will restart in the background shortly: if your SSH session goes through the EasyTier tunnel, it will disconnect; reconnect once the service is back
+SSH 断开不会中断升级，重连后请用 easytier-core --version 确认版本	An SSH disconnect will not interrupt the upgrade; after reconnecting, verify the version with easytier-core --version
+无法安排后台重启，请手动重启 EasyTier 服务	Could not schedule a background restart; please restart the EasyTier service manually
+服务当前未运行，二进制已替换，请手动启动服务	The service is not currently running; binaries were replaced, please start the service manually
+写入临时文件失败	Failed to write temporary file
+替换二进制文件失败	Failed to replace binary file
+未找到 Web 控制台数据库，跳过备份	Web console database not found, skipping backup
+升级前未启用 Web 控制台，跳过数据库备份	Web console is not enabled before upgrade, skipping database backup
+数据库备份失败，已中止升级	Database backup failed, upgrade aborted
 未检测到 EasyTier 服务端，请先安装	EasyTier server not detected, please install it first
 \n服务端升级信息：\n	\nServer upgrade info:\n
   目标版本：镜像 easytier/easytier:latest（Compose 中固定使用 latest）\n	  Target version: image easytier/easytier:latest (Compose always uses latest)\n
@@ -763,7 +774,7 @@ register_module() {
 # 模块：EasyTier
 # ====================================================================
 
-ET_MODULE_VERSION="1.4.0"
+ET_MODULE_VERSION="1.4.1"
 
 ET_REPO="EasyTier/EasyTier"
 GITHUB_API_BASE="${GITHUB_API_BASE:-https://api.github.com}"
@@ -856,6 +867,7 @@ et_get_arch() {
             armv6l|armv6|arm) arch="arm" ;;
             riscv64) arch="riscv64" ;;
             loongarch64) arch="loongarch64" ;;
+            ppc64le) arch="ppc64le" ;;
             mips) arch="mips" ;;
             mipsel) arch="mipsel" ;;
             *)
@@ -1152,6 +1164,7 @@ et_install_binaries() {
     local extract_dir=""
     local source_dir=""
     local binary=""
+    local target=""
     local found_binary=false
 
     asset_name="easytier-linux-${arch}-${version}.zip"
@@ -1173,9 +1186,16 @@ et_install_binaries() {
         die "未在安装包中找到二进制目录"
     fi
 
+    # 先写到同目录临时文件再原子替换：服务未停止时也不会报 Text file busy，
+    # 替换完成前运行中的进程仍使用旧二进制，网络与 SSH 不会中断。
     for binary in "${ET_CLIENT_BINARIES[@]}"; do
         if [[ -f "${source_dir}/${binary}" ]]; then
-            install -m 0755 "${source_dir}/${binary}" "${ET_BIN_DIR}/${binary}"
+            target="${ET_BIN_DIR}/.${binary}.new.$$"
+            install -m 0755 "${source_dir}/${binary}" "${target}" || die "写入临时文件失败"
+            mv -f "${target}" "${ET_BIN_DIR}/${binary}" || {
+                rm -f "${target}"
+                die "替换二进制文件失败"
+            }
             found_binary=true
         fi
     done
@@ -1215,6 +1235,7 @@ et_write_compose() {
     local web_api_port="${7:-${ET_WEB_API_PORT}}"
     local web_config_port="${8:-${ET_WEB_CONFIG_PORT}}"
     local web_config_protocol="${9:-${ET_WEB_CONFIG_PROTOCOL}}"
+    local web_config_host="${10:-}"
     local tmp_file="${ET_COMPOSE_FILE}.tmp.$$"
 
     mkdir -p "${ET_COMPOSE_DIR}"
@@ -1275,6 +1296,9 @@ EOF
       com.centurylinklabs.watchtower.enable: "true"
     container_name: ${ET_WEB_CONTAINER_NAME}
     network_mode: host
+    # 镜像自带针对 easytier-core 的 HEALTHCHECK，Web 容器里执行会一直失败，这里禁用
+    healthcheck:
+      test: ["NONE"]
     environment:
       - TZ=${TIME_ZONE}
     image: easytier/easytier:latest
@@ -1290,6 +1314,13 @@ EOF
             cat >>"${tmp_file}" <<EOF
       - "--api-host"
       - "${web_api_url}"
+EOF
+        fi
+        # 2.7.2+ 支持 --config-server-host：控制台生成设备接入命令时使用该地址
+        if [[ -n ${web_config_host} ]]; then
+            cat >>"${tmp_file}" <<EOF
+      - "--config-server-host"
+      - "${web_config_host}"
 EOF
         fi
         cat >>"${tmp_file}" <<EOF
@@ -1577,7 +1608,8 @@ et_run_server() {
         "${web_api_url}" \
         "${web_api_port}" \
         "${web_config_port}" \
-        "${web_config_protocol}"
+        "${web_config_protocol}" \
+        "${web_config_host}"
 
     log "拉取 Docker 镜像"
     "${ET_COMPOSE_CMD[@]}" -f "${ET_COMPOSE_FILE}" pull
@@ -1784,7 +1816,35 @@ et_server_version() {
     printf '%s' "${raw}"
 }
 
+# 延迟重启 systemd 服务：通过 systemd-run 定时器或脱离当前会话的后台进程执行，
+# 这样即使重启导致 EasyTier 隧道断开、SSH 会话被关闭，重启也会完整执行。
+et_schedule_service_restart() {
+    local svc="${ET_SERVICE_NAME}.service"
+    local delay="${1:-5}"
+    local systemctl_bin=""
+
+    systemctl_bin="$(command -v systemctl || true)"
+    [[ -n ${systemctl_bin} ]] || return 1
+
+    if command -v systemd-run >/dev/null 2>&1; then
+        if systemd-run --quiet --collect --unit="easytier-restart-$$" \
+            --on-active="${delay}s" --timer-property=AccuracySec=100ms \
+            "${systemctl_bin}" restart "${svc}" >/dev/null 2>&1; then
+            return 0
+        fi
+    fi
+
+    # 兜底：新会话 + 忽略 SIGHUP，SSH 断开不会杀掉重启命令
+    if command -v setsid >/dev/null 2>&1; then
+        setsid nohup /bin/sh -c "sleep ${delay}; '${systemctl_bin}' restart '${svc}'" >/dev/null 2>&1 &
+    else
+        nohup /bin/sh -c "sleep ${delay}; '${systemctl_bin}' restart '${svc}'" >/dev/null 2>&1 &
+    fi
+    return 0
+}
+
 # 升级客户端：只替换二进制文件，不改动 systemd 服务文件（CLI 组网与控制台接入都适用）
+# 升级期间服务保持运行，最后再延迟重启，避免通过 EasyTier 隧道 SSH 连接时中途断线导致升级中断
 et_upgrade_client() {
     local current_raw="未知"
     local current=""
@@ -1825,29 +1885,32 @@ et_upgrade_client() {
         return 0
     fi
 
-    if systemctl is-active --quiet "${ET_SERVICE_NAME}.service"; then
-        log "停止正在运行的 EasyTier 服务"
-        systemctl stop "${ET_SERVICE_NAME}.service"
-    fi
-
-    # 放在子 shell 中执行：安装失败时只退出子 shell，便于恢复服务后再报错
+    # 升级期间不停止服务：先下载、校验并原子替换二进制（运行中的进程继续使用旧文件），
+    # 最后再延迟重启服务，因此通过 EasyTier 隧道 SSH 连接时断开也不会中断升级。
+    log "正在下载并替换二进制文件，期间服务保持运行"
     if ! ( et_install_binaries "${latest}" "${arch}" ); then
-        warn "升级失败，尝试恢复原服务"
-        systemctl start "${ET_SERVICE_NAME}.service" || true
-        die "EasyTier 客户端升级失败，请检查网络后重试"
+        die "EasyTier 客户端升级失败，服务未受影响，请检查网络后重试"
     fi
 
-    if [[ -f "${ET_SERVICE_FILE}" ]]; then
-        log "重启 EasyTier 服务"
-        systemctl daemon-reload
-        systemctl restart "${ET_SERVICE_NAME}.service"
-    else
+    if [[ ! -f "${ET_SERVICE_FILE}" ]]; then
         warn "未找到 ${ET_SERVICE_FILE}，仅替换了二进制文件，请手动启动客户端"
+        log "EasyTier 客户端已升级到 ${latest}"
+        return 0
+    fi
+
+    if systemctl is-active --quiet "${ET_SERVICE_NAME}.service"; then
+        systemctl daemon-reload
+        if et_schedule_service_restart 5; then
+            log "EasyTier 服务将在后台延迟重启：若你正通过 EasyTier 隧道 SSH 连接，当前会话会断开，服务重启后请稍等重连"
+            log "SSH 断开不会中断升级，重连后请用 easytier-core --version 确认版本"
+        else
+            warn "无法安排后台重启，请手动重启 EasyTier 服务"
+        fi
+    else
+        log "服务当前未运行，二进制已替换，请手动启动服务"
     fi
 
     log "EasyTier 客户端已升级到 ${latest}"
-    log "查看状态：systemctl status ${ET_SERVICE_NAME}"
-    log "查看节点：easytier-cli node"
     log "如需回退：EASYTIER_VERSION=vX.Y.Z bash ${SCRIPT_NAME} 后重新安装客户端"
 }
 
@@ -1856,6 +1919,8 @@ et_upgrade_server() {
     local current_raw="未知"
     local raw=""
     local confirm=""
+    local db_backup=""
+    local ext=""
 
     if ! et_server_installed; then
         log "未检测到 EasyTier 服务端，请先安装"
@@ -1879,6 +1944,24 @@ et_upgrade_server() {
     if [[ ${confirm} != "y" && ${confirm} != "Y" ]]; then
         log "已取消升级"
         return 0
+    fi
+
+    # 2.7+ 的 Web 管理端升级后会执行数据库迁移，升级前先备份数据库（失败则中止）
+    if grep -qE "^[[:space:]]+${ET_WEB_SERVICE_NAME}:" "${ET_COMPOSE_FILE}" 2>/dev/null; then
+        if [[ -f "${ET_WEB_DATA_DIR}/et.db" ]]; then
+            db_backup="${ET_WEB_DATA_DIR}/et.db.bak.$(date '+%Y%m%d%H%M%S')"
+            log "备份数据库到 ${db_backup}"
+            cp -a "${ET_WEB_DATA_DIR}/et.db" "${db_backup}" || die "数据库备份失败，已中止升级"
+            for ext in wal shm; do
+                if [[ -f "${ET_WEB_DATA_DIR}/et.db-${ext}" ]]; then
+                    cp -a "${ET_WEB_DATA_DIR}/et.db-${ext}" "${db_backup}-${ext}" || true
+                fi
+            done
+        else
+            warn "未找到 Web 控制台数据库，跳过备份"
+        fi
+    else
+        log "升级前未启用 Web 控制台，跳过数据库备份"
     fi
 
     log "拉取最新镜像"

@@ -8,7 +8,7 @@
 
 ## 一键安装
 
-脚本约 155KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
+脚本约 160KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/install.sh -o install.sh
@@ -429,7 +429,7 @@ register_module "xxx" "显示名称" xx_menu
 
 主菜单会自动多出这一项，无需改动菜单代码。
 
-**体积提醒**：脚本目前约 155KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
+**体积提醒**：脚本目前约 160KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
 
 ## 目录结构
 
