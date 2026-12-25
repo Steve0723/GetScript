@@ -5,7 +5,7 @@
 #   - Certbot 模块（来自 Steve0723/certbot-installer）
 #   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 运行（脚本约 160KB，超过 Linux 单参数上限约 128KB，
+# 运行（脚本约 175KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
 #   curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o GetScript
 #   sudo bash GetScript
@@ -21,7 +21,7 @@
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.1.1"
+SCRIPT_VERSION="1.2.0"
 SCRIPT_NAME="GetScript"
 
 # 自更新地址：可用环境变量 GETSCRIPT_UPDATE_URL / GETSCRIPT_UPDATE_MIRROR 覆盖
@@ -554,6 +554,16 @@ Host/域名不能为空	The host/domain cannot be empty
 请输入要删除的规则序号，输入 0 取消： 	Enter the number of the rule to delete, or 0 to cancel: 
 删除后的配置验证失败，操作已取消	Config validation after deletion failed, the operation was cancelled
 规则已删除	Rule deleted
+当前没有可修改的规则	No rules to edit
+请输入要修改的规则序号，输入 0 取消： 	Enter the number of the rule to edit, or 0 to cancel: 
+规则解析失败，无法修改	Failed to parse the rule, cannot edit
+直接回车保留当前值	Press Enter to keep the current value
+是否修改传输类型？[y/N] 	Modify the transport type? [y/N] 
+规则已修改	Rule updated
+修改后的配置验证失败，已撤销本次修改	Config validation after editing failed, this change has been reverted
+未做任何修改	No changes made
+\n当前规则：%s -> %s（%s）\n	\nCurrent rule: %s -> %s (%s)\n
+\n当前传输类型：%s\n	\nCurrent transport type: %s\n
 服务正在运行，正在应用变更...	The service is running, applying the changes...
 服务重启失败，请查看日志	Service restart failed, please check the logs
 当前系统未安装 crontab，无法管理定时任务	crontab is not installed on this system, cannot manage cron jobs
@@ -583,13 +593,14 @@ Realm 已完全卸载，本管理脚本已保留	Realm has been completely unins
  %s1%s. 安装/更新 Realm\n	 %s1%s. Install/update Realm\n
  %s2%s. 添加转发规则\n	 %s2%s. Add a forwarding rule\n
  %s3%s. 查看转发规则\n	 %s3%s. View forwarding rules\n
- %s4%s. 删除转发规则\n	 %s4%s. Delete a forwarding rule\n
- %s5%s. 启动服务\n	 %s5%s. Start the service\n
- %s6%s. 停止服务\n	 %s6%s. Stop the service\n
- %s7%s. 重启服务\n	 %s7%s. Restart the service\n
- %s8%s. 定时任务管理\n	 %s8%s. Cron job management\n
- %s9%s. 查看日志\n	 %s9%s. View logs\n
- %s10%s. 完全卸载\n	 %s10%s. Uninstall completely\n
+ %s4%s. 修改转发规则\n	 %s4%s. Edit a forwarding rule\n
+ %s5%s. 删除转发规则\n	 %s5%s. Delete a forwarding rule\n
+ %s6%s. 启动服务\n	 %s6%s. Start the service\n
+ %s7%s. 停止服务\n	 %s7%s. Stop the service\n
+ %s8%s. 重启服务\n	 %s8%s. Restart the service\n
+ %s9%s. 定时任务管理\n	 %s9%s. Cron job management\n
+ %s10%s. 查看日志\n	 %s10%s. View logs\n
+ %s11%s. 完全卸载\n	 %s11%s. Uninstall completely\n
  %s0%s. 退出脚本\n	 %s0%s. Exit the script\n
 Realm 未安装	Realm is not installed
 Realm 未安装，请从主菜单选择第 1 项安装	Realm is not installed; select item 1 in the main menu to install it
@@ -600,7 +611,7 @@ guard: Realm 服务恢复失败	guard: failed to recover the Realm service
 正在检查依赖...	Checking dependencies...
 缺少下载工具，无法自动安装 Realm	No download tool available, cannot install Realm automatically
 Realm 未安装，请从主菜单选择第 1 项手动安装	Realm is not installed; select item 1 in the main menu to install it manually
-请选择 [0-10]： 	Select [0-10]: 
+请选择 [0-11]： 	Select [0-11]: 
 Realm 未安装，请先选择第 1 项安装	Realm is not installed, please select item 1 to install it first
 Realm 服务已在运行	The Realm service is already running
 服务启动失败	Failed to start the service
@@ -735,6 +746,8 @@ I18N_CATALOG
 ^日志文件：(.+)$	Log file: $1
 ^选择无效：(.+)$	Invalid selection: $1
 ^请选择操作 \[0-([0-9]+)\]：$	Select an action [0-$1]: 
+^请选择 \[1-6\]，默认 ([0-9]+)： $	Select [1-6], default $1: 
+^请选择 \[1-2\]，默认 ([0-9]+)： $	Select [1-2], default $1: 
 I18N_RULES
 
     I18N_READY=1
@@ -3794,43 +3807,24 @@ rl_list_rules() {
     done
 }
 
-rl_add_forward_rule() {
-    local listen=""
-    local remote=""
-    local listen_ip=""
-    local listen_port=""
-    local remote_host=""
-    local remote_port=""
-    local mode=""
-    local side=""
-    local transport=""
+# 交互选择传输类型，结果写入全局变量：
+# RL_CHOSEN_LISTEN_TRANSPORT / RL_CHOSEN_REMOTE_TRANSPORT / RL_CHOSEN_NETWORK_LINE
+rl_choose_transport() {
+    local default_mode="${1:-1}"
+    local default_side="${2:-1}"
+    local remote_address="${3:-}"
     local listen_transport=""
     local remote_transport=""
     local network_line="network = { use_udp = false }"
+    local mode=""
+    local side=""
+    local transport=""
     local ws_host=""
     local ws_path="/"
     local cert_mode=""
     local cert_file=""
     local key_file=""
     local insecure=""
-    local backup
-
-    rl_info "添加转发规则"
-    printf '%s\n' "-------------------------------------------------------------"
-
-    listen_ip="$(rl_ask_valid "本机监听 IP（IPv4 或 IPv6）" rl_validate_listen_ip "0.0.0.0")" || return 0
-    listen_port="$(rl_ask_valid "本机监听端口" rl_validate_port "8080")" || return 0
-    remote_host="$(rl_ask_valid "目标 IP/域名" rl_validate_remote_host "127.0.0.1")" || return 0
-    remote_port="$(rl_ask_valid "目标端口" rl_validate_port "80")" || return 0
-
-    listen="$(rl_format_host_port "${listen_ip}" "${listen_port}")"
-    remote="$(rl_format_host_port "${remote_host}" "${remote_port}")"
-
-    if grep -Fq "listen = \"${listen}\"" "${RL_CONFIG_FILE}" 2>/dev/null; then
-        rl_err "监听地址 ${listen} 已存在，不能重复添加"
-        return 0
-    fi
-    rl_check_port_available "${listen_port}" || return 0
 
     printf '\n%s\n' "选择传输类型："
     printf '  %s1%s. TCP 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
@@ -3839,8 +3833,8 @@ rl_add_forward_rule() {
     printf '  %s4%s. WS WebSocket 明文\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '  %s5%s. WSS WebSocket 加密\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '  %s6%s. TLS 加密\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-    read -r -p "请选择 [1-6]，默认 1： " mode || mode=""
-    mode="${mode:-1}"
+    read -r -p "请选择 [1-6]，默认 ${default_mode}： " mode || mode=""
+    mode="${mode:-${default_mode}}"
 
     case "${mode}" in
         1)
@@ -3857,19 +3851,19 @@ rl_add_forward_rule() {
             printf '\n%s\n' "选择本机在链路中的角色："
             printf '  %s1%s. 服务端：本机监听并接收 WebSocket/TLS 连接\n' "${RL_C_GREEN}" "${RL_C_RESET}"
             printf '  %s2%s. 客户端：本机主动连接远端 Realm\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-            read -r -p "请选择 [1-2]，默认 1： " side || side=""
-            side="${side:-1}"
+            read -r -p "请选择 [1-2]，默认 ${default_side}： " side || side=""
+            side="${side:-${default_side}}"
             [[ "${side}" == "1" || "${side}" == "2" ]] || {
                 rl_err "角色选择无效"
-                return 0
+                return 1
             }
 
-            ws_host="$(rl_host_from_address "${remote}")"
+            ws_host="$(rl_host_from_address "${remote_address}")"
             if [[ "${mode}" == "4" || "${mode}" == "5" ]]; then
-                ws_host="$(rl_ask_valid "WebSocket Host，通常填域名" rl_validate_ws_host "${ws_host}")" || return 0
-                ws_path="$(rl_ask_valid "WebSocket 路径" rl_validate_ws_path "/")" || return 0
+                ws_host="$(rl_ask_valid "WebSocket Host，通常填域名" rl_validate_ws_host "${ws_host}")" || return 1
+                ws_path="$(rl_ask_valid "WebSocket 路径" rl_validate_ws_path "/")" || return 1
             else
-                ws_host="$(rl_ask_valid "TLS 域名/SNI/自签名名称" rl_validate_ws_host "${ws_host}")" || return 0
+                ws_host="$(rl_ask_valid "TLS 域名/SNI/自签名名称" rl_validate_ws_host "${ws_host}")" || return 1
             fi
 
             if [[ "${mode}" == "5" && "${side}" == "1" ]] || [[ "${mode}" == "6" && "${side}" == "1" ]]; then
@@ -3879,11 +3873,11 @@ rl_add_forward_rule() {
                 read -r -p "请选择 [1-2]，默认 1： " cert_mode || cert_mode=""
                 cert_mode="${cert_mode:-1}"
                 if [[ "${cert_mode}" == "2" ]]; then
-                    cert_file="$(rl_ask_valid "证书文件绝对路径（PEM）" rl_validate_cert_path "")" || return 0
-                    key_file="$(rl_ask_valid "私钥文件绝对路径（PEM）" rl_validate_cert_path "")" || return 0
+                    cert_file="$(rl_ask_valid "证书文件绝对路径（PEM）" rl_validate_cert_path "")" || return 1
+                    key_file="$(rl_ask_valid "私钥文件绝对路径（PEM）" rl_validate_cert_path "")" || return 1
                 elif [[ "${cert_mode}" != "1" ]]; then
                     rl_err "证书模式选择无效"
-                    return 0
+                    return 1
                 fi
             elif [[ "${mode}" == "5" || "${mode}" == "6" ]]; then
                 if rl_confirm "跳过证书校验（自签名证书或测试环境请选择是）" "N"; then
@@ -3928,9 +3922,49 @@ rl_add_forward_rule() {
             ;;
         *)
             rl_err "传输类型选择无效"
-            return 0
+            return 1
             ;;
     esac
+
+    RL_CHOSEN_LISTEN_TRANSPORT="${listen_transport}"
+    RL_CHOSEN_REMOTE_TRANSPORT="${remote_transport}"
+    RL_CHOSEN_NETWORK_LINE="${network_line}"
+    return 0
+}
+
+rl_add_forward_rule() {
+    local listen=""
+    local remote=""
+    local listen_ip=""
+    local listen_port=""
+    local remote_host=""
+    local remote_port=""
+    local listen_transport=""
+    local remote_transport=""
+    local network_line="network = { use_udp = false }"
+    local backup
+
+    rl_info "添加转发规则"
+    printf '%s\n' "-------------------------------------------------------------"
+
+    listen_ip="$(rl_ask_valid "本机监听 IP（IPv4 或 IPv6）" rl_validate_listen_ip "0.0.0.0")" || return 0
+    listen_port="$(rl_ask_valid "本机监听端口" rl_validate_port "8080")" || return 0
+    remote_host="$(rl_ask_valid "目标 IP/域名" rl_validate_remote_host "127.0.0.1")" || return 0
+    remote_port="$(rl_ask_valid "目标端口" rl_validate_port "80")" || return 0
+
+    listen="$(rl_format_host_port "${listen_ip}" "${listen_port}")"
+    remote="$(rl_format_host_port "${remote_host}" "${remote_port}")"
+
+    if grep -Fq "listen = \"${listen}\"" "${RL_CONFIG_FILE}" 2>/dev/null; then
+        rl_err "监听地址 ${listen} 已存在，不能重复添加"
+        return 0
+    fi
+    rl_check_port_available "${listen_port}" || return 0
+
+    rl_choose_transport 1 1 "${remote}" || return 0
+    listen_transport="${RL_CHOSEN_LISTEN_TRANSPORT}"
+    remote_transport="${RL_CHOSEN_REMOTE_TRANSPORT}"
+    network_line="${RL_CHOSEN_NETWORK_LINE}"
 
     backup="${RL_CONFIG_FILE}.bak.$$"
     cp -a "${RL_CONFIG_FILE}" "${backup}" 2>/dev/null || rl_ensure_config_file
@@ -4063,6 +4097,208 @@ rl_delete_forward_rule() {
     if rl_service_is_active; then
         rl_info "服务正在运行，正在应用变更..."
         rl_service_restart >/dev/null 2>&1 || rl_warn "服务重启失败，请查看日志"
+    fi
+}
+
+# 根据现有规则字段推断传输类型默认选项：输出 "<模式 1-6> <角色 1-2>"
+rl_detect_rule_transport_defaults() {
+    local listen_t="$1"
+    local remote_t="$2"
+    local network="$3"
+    local mode="1"
+    local side="1"
+    local lt_kind="${listen_t%%;*}"
+    local rt_kind="${remote_t%%;*}"
+
+    if [[ "${network}" == *"no_tcp = true"* && "${network}" == *"use_udp = true"* ]]; then
+        mode="2"
+    elif [[ "${network}" == *"use_udp = true"* ]]; then
+        mode="3"
+    elif [[ "${lt_kind}" == "ws" || "${rt_kind}" == "ws" ]]; then
+        if [[ "${listen_t}" == *";tls"* || "${remote_t}" == *";tls"* ]]; then
+            mode="5"
+        else
+            mode="4"
+        fi
+    elif [[ "${lt_kind}" == "tls" || "${rt_kind}" == "tls" ]]; then
+        mode="6"
+    fi
+
+    if [[ "${mode}" == "4" || "${mode}" == "5" || "${mode}" == "6" ]]; then
+        if [[ -n "${remote_t}" && -z "${listen_t}" ]]; then
+            side="2"
+        fi
+    fi
+
+    printf '%s %s' "${mode}" "${side}"
+}
+
+rl_edit_forward_rule() {
+    local total
+    local choice
+    local old_listen
+    local old_remote
+    local old_listen_transport
+    local old_remote_transport
+    local old_network
+    local old_network_line
+    local old_listen_ip
+    local old_listen_port
+    local old_remote_host
+    local old_remote_port
+    local new_listen_ip
+    local new_listen_port
+    local new_remote_host
+    local new_remote_port
+    local new_listen
+    local new_remote
+    local listen_transport
+    local remote_transport
+    local network_line
+    local change_transport=""
+    local transport_defaults=""
+    local default_mode="1"
+    local default_side="1"
+    local description=""
+    local backup=""
+    local new_block=""
+
+    total="$(rl_count_rules)"
+    if [[ "${total}" == "0" ]]; then
+        rl_info "当前没有可修改的规则"
+        return
+    fi
+
+    rl_list_rules
+    printf '\n'
+    read -r -p "请输入要修改的规则序号，输入 0 取消： " choice || choice="0"
+    choice="${choice:-0}"
+
+    [[ "${choice}" == "0" ]] && return
+    if [[ ! "${choice}" =~ ^[0-9]+$ ]]; then
+        rl_err "序号无效：${choice}"
+        return
+    fi
+    choice=$((10#${choice}))
+    if (( choice < 1 || choice > total )); then
+        rl_err "序号无效：${choice}"
+        return
+    fi
+
+    old_listen="$(rl_get_rule_field "${choice}" "listen" || true)"
+    old_remote="$(rl_get_rule_field "${choice}" "remote" || true)"
+    if [[ -z "${old_listen}" || -z "${old_remote}" ]]; then
+        rl_err "规则解析失败，无法修改"
+        return
+    fi
+    old_listen_transport="$(rl_get_rule_field "${choice}" "listen_transport" || true)"
+    old_remote_transport="$(rl_get_rule_field "${choice}" "remote_transport" || true)"
+    old_network="$(rl_get_rule_field "${choice}" "network" || true)"
+    description="$(rl_describe_rule "${old_listen_transport}" "${old_remote_transport}" "${old_network}")"
+
+    if [[ -n "${old_network}" ]]; then
+        old_network_line="network = ${old_network}"
+    else
+        old_network_line="network = { use_udp = false }"
+    fi
+
+    printf '\n当前规则：%s -> %s（%s）\n' "${old_listen}" "${old_remote}" "${description}"
+    rl_info "直接回车保留当前值"
+
+    old_listen_ip="$(rl_host_from_address "${old_listen}")"
+    old_listen_port="$(rl_port_from_address "${old_listen}")"
+    old_remote_host="$(rl_host_from_address "${old_remote}")"
+    old_remote_port="$(rl_port_from_address "${old_remote}")"
+
+    new_listen_ip="$(rl_ask_valid "本机监听 IP（IPv4 或 IPv6）" rl_validate_listen_ip "${old_listen_ip}")" || return 0
+    new_listen_port="$(rl_ask_valid "本机监听端口" rl_validate_port "${old_listen_port}")" || return 0
+    new_remote_host="$(rl_ask_valid "目标 IP/域名" rl_validate_remote_host "${old_remote_host}")" || return 0
+    new_remote_port="$(rl_ask_valid "目标端口" rl_validate_port "${old_remote_port}")" || return 0
+
+    new_listen="$(rl_format_host_port "${new_listen_ip}" "${new_listen_port}")"
+    new_remote="$(rl_format_host_port "${new_remote_host}" "${new_remote_port}")"
+
+    listen_transport="${old_listen_transport}"
+    remote_transport="${old_remote_transport}"
+    network_line="${old_network_line}"
+
+    read -r -p "是否修改传输类型？[y/N] " change_transport || change_transport=""
+    if [[ "${change_transport}" == "y" || "${change_transport}" == "Y" ]]; then
+        transport_defaults="$(rl_detect_rule_transport_defaults "${old_listen_transport}" "${old_remote_transport}" "${old_network}")"
+        default_mode="${transport_defaults%% *}"
+        default_side="${transport_defaults##* }"
+        printf '\n当前传输类型：%s\n' "${description}"
+        rl_choose_transport "${default_mode}" "${default_side}" "${new_remote}" || return 0
+        listen_transport="${RL_CHOSEN_LISTEN_TRANSPORT}"
+        remote_transport="${RL_CHOSEN_REMOTE_TRANSPORT}"
+        network_line="${RL_CHOSEN_NETWORK_LINE}"
+    fi
+
+    if [[ "${new_listen}" == "${old_listen}" \
+        && "${new_remote}" == "${old_remote}" \
+        && "${listen_transport}" == "${old_listen_transport}" \
+        && "${remote_transport}" == "${old_remote_transport}" \
+        && "${network_line}" == "${old_network_line}" ]]; then
+        rl_info "未做任何修改"
+        return
+    fi
+
+    if [[ "${new_listen}" != "${old_listen}" ]] \
+        && grep -Fq "listen = \"${new_listen}\"" "${RL_CONFIG_FILE}" 2>/dev/null; then
+        rl_err "监听地址 ${new_listen} 已存在，不能重复添加"
+        return
+    fi
+    if [[ "${new_listen_port}" != "${old_listen_port}" ]]; then
+        rl_check_port_available "${new_listen_port}" || return
+    fi
+
+    backup="${RL_CONFIG_FILE}.bak.$$"
+    new_block="${backup}.block"
+    cp -a "${RL_CONFIG_FILE}" "${backup}"
+
+    {
+        printf '[[endpoints]]\n'
+        printf 'listen = "%s"\n' "$(rl_toml_escape "${new_listen}")"
+        printf 'remote = "%s"\n' "$(rl_toml_escape "${new_remote}")"
+        if [[ -n "${listen_transport}" ]]; then
+            printf 'listen_transport = "%s"\n' "$(rl_toml_escape "${listen_transport}")"
+        fi
+        if [[ -n "${remote_transport}" ]]; then
+            printf 'remote_transport = "%s"\n' "$(rl_toml_escape "${remote_transport}")"
+        fi
+        printf '%s\n' "${network_line}"
+    } >"${new_block}"
+
+    awk -v target="${choice}" -v block="${new_block}" '
+        BEGIN { count = 0; skip = 0 }
+        /^\[\[endpoints\]\]/ {
+            count++
+            if (count == target) {
+                while ((getline line < block) > 0) print line
+                close(block)
+                print ""
+                skip = 1
+                next
+            } else {
+                skip = 0
+            }
+        }
+        skip { next }
+        { print }
+    ' "${RL_CONFIG_FILE}" >"${backup}.new"
+
+    if rl_validate_config "${backup}.new" >/dev/null 2>&1; then
+        mv -f "${backup}.new" "${RL_CONFIG_FILE}"
+        rm -f "${backup}" "${new_block}"
+        rl_ok "规则已修改"
+        rl_list_rules
+        if rl_service_is_active; then
+            rl_info "服务正在运行，正在应用变更..."
+            rl_service_restart >/dev/null 2>&1 || rl_warn "服务重启失败，请查看日志"
+        fi
+    else
+        rm -f "${backup}.new" "${new_block}" "${backup}"
+        rl_err "修改后的配置验证失败，已撤销本次修改"
     fi
 }
 
@@ -4278,16 +4514,17 @@ rl_show_menu() {
     printf '%s\n' "---------------------------------------------"
     printf ' %s2%s. 添加转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf ' %s3%s. 查看转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-    printf ' %s4%s. 删除转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s4%s. 修改转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s5%s. 删除转发规则\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '%s\n' "---------------------------------------------"
-    printf ' %s5%s. 启动服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-    printf ' %s6%s. 停止服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-    printf ' %s7%s. 重启服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s6%s. 启动服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s7%s. 停止服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s8%s. 重启服务\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '%s\n' "---------------------------------------------"
-    printf ' %s8%s. 定时任务管理\n' "${RL_C_GREEN}" "${RL_C_RESET}"
-    printf ' %s9%s. 查看日志\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s9%s. 定时任务管理\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s10%s. 查看日志\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '%s\n' "---------------------------------------------"
-    printf ' %s10%s. 完全卸载\n' "${RL_C_GREEN}" "${RL_C_RESET}"
+    printf ' %s11%s. 完全卸载\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '%s\n' "---------------------------------------------"
     printf ' %s0%s. 退出脚本\n' "${RL_C_GREEN}" "${RL_C_RESET}"
     printf '%s\n' "============================================="
@@ -4394,14 +4631,15 @@ rl_menu() {
 
     while true; do
         rl_show_menu
-        IFS= read -r -p "请选择 [0-10]： " choice || choice="0"
+        IFS= read -r -p "请选择 [0-11]： " choice || choice="0"
 
         case "${choice}" in
             1) rl_install_realm ;;
             2) rl_add_forward_rule ;;
             3) rl_list_rules ;;
-            4) rl_delete_forward_rule ;;
-            5)
+            4) rl_edit_forward_rule ;;
+            5) rl_delete_forward_rule ;;
+            6)
                 if ! rl_realm_installed; then
                     rl_err "Realm 未安装，请先选择第 1 项安装"
                 elif rl_service_is_active; then
@@ -4410,14 +4648,14 @@ rl_menu() {
                     rl_err "服务启动失败"
                 fi
                 ;;
-            6)
+            7)
                 if rl_service_is_active; then
                     rl_service_stop && rl_ok "Realm 服务已停止"
                 else
                     rl_warn "Realm 服务未运行"
                 fi
                 ;;
-            7)
+            8)
                 if ! rl_realm_installed; then
                     rl_err "Realm 未安装，请先选择第 1 项安装"
                 elif rl_service_restart; then
@@ -4426,9 +4664,9 @@ rl_menu() {
                     rl_err "服务重启失败"
                 fi
                 ;;
-            8) rl_cron_management ;;
-            9) rl_view_logs ;;
-            10) rl_uninstall_realm ;;
+            9) rl_cron_management ;;
+            10) rl_view_logs ;;
+            11) rl_uninstall_realm ;;
             0)
                 printf '\n'
                 rl_ok "已返回主菜单"
@@ -4437,7 +4675,7 @@ rl_menu() {
             *) rl_err "选择无效：${choice}" ;;
         esac
 
-        [[ "${choice}" == "8" ]] || rl_press_enter
+        [[ "${choice}" == "9" ]] || rl_press_enter
     done
 }
 
