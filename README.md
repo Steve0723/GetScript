@@ -8,7 +8,7 @@
 
 ## 一键安装
 
-脚本约 175KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
+脚本约 190KB，超过了 Linux 单个命令行参数的上限（约 128KB），**不能用 `bash -c "$(curl ...)"` 的方式运行**，会报 `Argument list too long`。请先下载到本地再执行：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o GetScript
@@ -51,6 +51,31 @@ sudo bash GetScript --version
   - `GETSCRIPT_UPDATE_URL`：自定义更新地址（如自己的镜像）
   - `GETSCRIPT_UPDATE_MIRROR`：自定义备用镜像（设为空字符串 `GETSCRIPT_UPDATE_MIRROR=` 可关闭回退）
 
+## GitHub 代理
+
+脚本支持为 GitHub 访问开启加速代理（URL 前缀代理，例如 `https://gh-proxy.com/`），开启后会按「代理前缀 + 原 GitHub 地址」的格式访问。
+
+主菜单选择 `5) GitHub 代理设置` 可交互操作：
+
+- 开启 / 关闭 GitHub 代理
+- 修改代理前缀
+- 测试代理连接（通过代理拉取本脚本并校验内容）
+
+生效范围：
+
+- 脚本自更新（`raw.githubusercontent.com`）
+- EasyTier：GitHub API 查询最新版本、Release 安装包下载
+- Realm：GitHub API 查询最新版本、Release 安装包下载
+
+说明：
+
+- 代理失败时会自动回退尝试直连 GitHub，仍失败再按原有逻辑报错或回退 jsDelivr 镜像
+- 代理开关保存在 `/etc/getscript.conf`（可用 `GETSCRIPT_CONFIG_FILE` 指定其他路径），脚本自更新后配置保留
+- 环境变量优先级高于配置文件：
+  - `GITHUB_PROXY_ENABLED=1|0`
+  - `GITHUB_PROXY_PREFIX=https://gh-proxy.com/`
+- 首次手动下载 `GetScript` 这一步不经过脚本内代理，需要自备网络或自行用镜像地址下载
+
 ## 界面语言
 
 脚本支持中文（默认）与英文两种界面，部分 VNC / 串口终端无法显示中文时可切换。
@@ -71,11 +96,12 @@ sudo bash GetScript --version
 
 ```
 ================ 安装管理程序 ================
-脚本版本：1.2.0
+脚本版本：1.3.0
  1) EasyTier 组网（客户端 / 服务端）
  2) Certbot 证书管理
  3) Realm 端口转发（规则 / 守护 / 更新）
  4) 更新脚本（从 GitHub 拉取最新版）
+ 5) GitHub 代理设置
  0) 退出
 ==============================================
 ```
@@ -449,7 +475,7 @@ register_module "xxx" "显示名称" xx_menu
 
 主菜单会自动多出这一项，无需改动菜单代码。
 
-**体积提醒**：脚本目前约 175KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
+**体积提醒**：脚本目前约 190KB，已超过 Linux 单个命令行参数上限（约 128KB），因此不能用 `bash -c "$(curl ...)"` 方式运行。继续新增模块会让体积更大，安装方式必须保持「先下载到文件再执行」。
 
 ## 目录结构
 

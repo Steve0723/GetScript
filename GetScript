@@ -5,7 +5,7 @@
 #   - Certbot 模块（来自 Steve0723/certbot-installer）
 #   - Realm 模块（来自 Steve0723/realm-forward）
 #
-# 运行（脚本约 175KB，超过 Linux 单参数上限约 128KB，
+# 运行（脚本约 190KB，超过 Linux 单参数上限约 128KB，
 #       不能用 bash -c "$(curl ...)"，会报 Argument list too long）：
 #   curl -fsSL https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript -o GetScript
 #   sudo bash GetScript
@@ -21,12 +21,17 @@
 #
 set -Eeuo pipefail
 
-SCRIPT_VERSION="1.2.0"
+SCRIPT_VERSION="1.3.0"
 SCRIPT_NAME="GetScript"
 
 # 自更新地址：可用环境变量 GETSCRIPT_UPDATE_URL / GETSCRIPT_UPDATE_MIRROR 覆盖
 GETSCRIPT_UPDATE_URL="${GETSCRIPT_UPDATE_URL:-https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript}"
 GETSCRIPT_UPDATE_MIRROR="${GETSCRIPT_UPDATE_MIRROR:-https://cdn.jsdelivr.net/gh/Steve0723/GetScript@main/GetScript}"
+
+# GitHub 代理配置（保存在配置文件，环境变量可覆盖）
+GETSCRIPT_CONFIG_FILE="${GETSCRIPT_CONFIG_FILE:-/etc/getscript.conf}"
+GITHUB_PROXY_ENABLED="${GITHUB_PROXY_ENABLED:-}"
+GITHUB_PROXY_PREFIX="${GITHUB_PROXY_PREFIX:-}"
 
 # 当前脚本的真实落盘路径（用于自更新替换自身）
 GETSCRIPT_SELF_PATH="$(readlink -f "${BASH_SOURCE[0]:-}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-}")"
@@ -82,6 +87,222 @@ detect_download_tool() {
     fi
 }
 
+# ====================================================================
+# GitHub 代理配置
+# ====================================================================
+
+# 读取配置文件（环境变量 GITHUB_PROXY_ENABLED / GITHUB_PROXY_PREFIX 优先）
+getscript_load_config() {
+    local file_enabled=""
+    local file_prefix=""
+    local line=""
+    local key=""
+    local value=""
+
+    if [[ -f ${GETSCRIPT_CONFIG_FILE} ]]; then
+        while IFS= read -r line || [[ -n ${line} ]]; do
+            line="${line%$'\r'}"
+            case "${line}" in
+                ''|\#*) continue ;;
+            esac
+            [[ ${line} == *=* ]] || continue
+            key="${line%%=*}"
+            value="${line#*=}"
+            value="${value#\"}"
+            value="${value%\"}"
+            case "${key}" in
+                GITHUB_PROXY_ENABLED)
+                    if [[ ${value} == "0" || ${value} == "1" ]]; then
+                        file_enabled="${value}"
+                    fi
+                    ;;
+                GITHUB_PROXY_PREFIX)
+                    file_prefix="${value}"
+                    ;;
+            esac
+        done <"${GETSCRIPT_CONFIG_FILE}"
+    fi
+
+    if [[ -z ${GITHUB_PROXY_ENABLED:-} ]]; then
+        GITHUB_PROXY_ENABLED="${file_enabled:-0}"
+    fi
+    if [[ -z ${GITHUB_PROXY_PREFIX:-} ]]; then
+        GITHUB_PROXY_PREFIX="${file_prefix:-}"
+    fi
+    GITHUB_PROXY_ENABLED="${GITHUB_PROXY_ENABLED:-0}"
+    GITHUB_PROXY_PREFIX="${GITHUB_PROXY_PREFIX:-}"
+    GITHUB_PROXY_PREFIX="${GITHUB_PROXY_PREFIX%/}"
+}
+
+getscript_github_proxy_active() {
+    [[ ${GITHUB_PROXY_ENABLED:-0} == "1" && -n ${GITHUB_PROXY_PREFIX:-} ]]
+}
+
+# 把 GitHub 地址改写为代理前缀地址；未开启代理或非 GitHub 地址时原样返回
+getscript_github_url() {
+    local url="$1"
+    local prefix=""
+
+    if ! getscript_github_proxy_active; then
+        printf '%s' "${url}"
+        return 0
+    fi
+
+    if [[ ${url} == https://github.com/* || ${url} == http://github.com/* \
+        || ${url} == https://api.github.com/* || ${url} == http://api.github.com/* \
+        || ${url} == https://raw.githubusercontent.com/* || ${url} == http://raw.githubusercontent.com/* \
+        || ${url} == https://objects.githubusercontent.com/* || ${url} == https://codeload.github.com/* \
+        || ${url} == https://gist.githubusercontent.com/* ]]; then
+        prefix="${GITHUB_PROXY_PREFIX%/}/"
+        printf '%s%s' "${prefix}" "${url}"
+    else
+        printf '%s' "${url}"
+    fi
+}
+
+getscript_save_proxy_config() {
+    local dir=""
+    local tmp_file=""
+
+    dir="$(dirname "${GETSCRIPT_CONFIG_FILE}")"
+    if ! mkdir -p "${dir}" 2>/dev/null; then
+        die "保存代理配置失败"
+    fi
+
+    tmp_file="${GETSCRIPT_CONFIG_FILE}.tmp.$$"
+    if ! {
+        printf '# GetScript config\n'
+        printf 'GITHUB_PROXY_ENABLED=%s\n' "${GITHUB_PROXY_ENABLED}"
+        printf 'GITHUB_PROXY_PREFIX=%s\n' "${GITHUB_PROXY_PREFIX}"
+    } >"${tmp_file}" 2>/dev/null; then
+        rm -f "${tmp_file}"
+        die "保存代理配置失败"
+    fi
+
+    if ! mv -f "${tmp_file}" "${GETSCRIPT_CONFIG_FILE}" 2>/dev/null; then
+        rm -f "${tmp_file}"
+        die "保存代理配置失败"
+    fi
+}
+
+getscript_prompt_proxy_prefix() {
+    local default="$1"
+    local value=""
+
+    while true; do
+        if [[ -n ${default} ]]; then
+            printf '代理前缀（例如 https://gh-proxy.com/）[%s]：' "${default}" >&2
+        else
+            printf '代理前缀（例如 https://gh-proxy.com/）：' >&2
+        fi
+        if ! read -r value; then
+            printf '\n' >&2
+            return 1
+        fi
+        value="$(trim "${value}")"
+        [[ -n ${value} ]] || value="${default}"
+        if [[ -z ${value} ]]; then
+            printf '代理地址不能为空\n' >&2
+            continue
+        fi
+        if [[ ${value} == http://* || ${value} == https://* ]] \
+            && [[ ${value} != *[[:space:]]* && ${value} != *\"* && ${value} != *\'* && ${value} != *\\* ]]; then
+            printf '%s' "${value%/}"
+            return 0
+        fi
+        printf '代理地址格式无效，请使用 http:// 或 https:// 开头的地址\n' >&2
+    done
+}
+
+getscript_test_proxy() {
+    local test_url="https://raw.githubusercontent.com/Steve0723/GetScript/main/GetScript"
+    local proxied_url=""
+    local tmp_file=""
+
+    if ! getscript_github_proxy_active; then
+        warn "GitHub 代理未开启，请先开启并设置代理前缀"
+        return 0
+    fi
+
+    if ! detect_download_tool; then
+        die "未找到下载工具（curl 或 wget），无法测试代理"
+    fi
+
+    proxied_url="$(getscript_github_url "${test_url}")"
+    tmp_file="$(mktemp "${TMPDIR:-/tmp}/GetScript-proxy-test.XXXXXX")" || die "创建临时文件失败"
+    log "正在测试代理连接..."
+    if getscript_download "${proxied_url}" "${tmp_file}" \
+        && grep -q '^SCRIPT_VERSION=' "${tmp_file}" 2>/dev/null; then
+        rm -f "${tmp_file}"
+        log "代理连接正常"
+    else
+        rm -f "${tmp_file}"
+        warn "代理连接失败，请检查代理地址与网络"
+    fi
+}
+
+getscript_proxy_menu() {
+    local choice=""
+    local prefix=""
+
+    while true; do
+        printf '\n%s\n' "================ GitHub 代理设置 ================"
+        if [[ ${GITHUB_PROXY_ENABLED:-0} == "1" ]]; then
+            printf '  状态：  已开启\n'
+        else
+            printf '  状态：  未开启\n'
+        fi
+        if [[ -n ${GITHUB_PROXY_PREFIX:-} ]]; then
+            printf '  代理前缀：%s\n' "${GITHUB_PROXY_PREFIX}"
+        else
+            printf '  代理前缀：未设置\n'
+        fi
+        printf '  影响范围：脚本更新、EasyTier 与 Realm 的 GitHub 版本查询和程序下载\n'
+        printf '%s\n' "------------------------------------------------"
+        printf '%s\n' " 1) 开启 GitHub 代理"
+        printf '%s\n' " 2) 关闭 GitHub 代理"
+        printf '%s\n' " 3) 修改代理前缀"
+        printf '%s\n' " 4) 测试代理连接"
+        printf '%s\n' " 0) 返回上级菜单"
+        printf '%s\n' "================================================"
+
+        IFS= read -r -p "请选择 [0-4]： " choice || die "读取输入失败"
+        choice="$(trim "${choice}")"
+
+        case "${choice}" in
+            1)
+                if [[ -z ${GITHUB_PROXY_PREFIX:-} ]]; then
+                    prefix="$(getscript_prompt_proxy_prefix "")" || continue
+                    GITHUB_PROXY_PREFIX="${prefix}"
+                fi
+                GITHUB_PROXY_ENABLED="1"
+                getscript_save_proxy_config
+                log "GitHub 代理已开启"
+                ;;
+            2)
+                GITHUB_PROXY_ENABLED="0"
+                getscript_save_proxy_config
+                log "GitHub 代理已关闭"
+                ;;
+            3)
+                prefix="$(getscript_prompt_proxy_prefix "${GITHUB_PROXY_PREFIX:-}")" || continue
+                GITHUB_PROXY_PREFIX="${prefix}"
+                getscript_save_proxy_config
+                log "代理前缀已更新"
+                ;;
+            4)
+                getscript_test_proxy
+                ;;
+            0)
+                return 0
+                ;;
+            *)
+                printf '请输入 0-4。\n' >&2
+                ;;
+        esac
+    done
+}
+
 install_system_packages() {
     local packages=("$@")
 
@@ -133,6 +354,12 @@ getscript_update_script() {
     local target_tmp=""
     local new_version=""
     local confirm=""
+    local update_url=""
+    local mirror_url=""
+    local candidate_url=""
+    local existing=""
+    local downloaded=false
+    local -a download_urls=()
 
     if [[ -z ${self_path} || ! -f ${self_path} ]]; then
         die "未找到当前脚本路径，无法自动替换，请手动下载覆盖"
@@ -142,20 +369,38 @@ getscript_update_script() {
         die "未找到下载工具（curl 或 wget），无法更新脚本"
     fi
 
+    update_url="$(getscript_github_url "${GETSCRIPT_UPDATE_URL}")"
+    mirror_url="$(getscript_github_url "${GETSCRIPT_UPDATE_MIRROR}")"
+
     printf '\n脚本更新信息：\n'
     printf '  当前版本：%s\n' "${SCRIPT_VERSION}"
     printf '  脚本位置：%s\n' "${self_path}"
-    printf '  更新地址：%s\n\n' "${GETSCRIPT_UPDATE_URL}"
+    printf '  更新地址：%s\n\n' "${update_url}"
 
     tmp_file="$(mktemp "${TMPDIR:-/tmp}/GetScript.XXXXXX")" || die "创建临时文件失败"
 
+    download_urls=("${update_url}")
+    for candidate_url in "${GETSCRIPT_UPDATE_URL}" "${mirror_url}" "${GETSCRIPT_UPDATE_MIRROR}"; do
+        [[ -n ${candidate_url} ]] || continue
+        for existing in "${download_urls[@]}"; do
+            if [[ ${existing} == "${candidate_url}" ]]; then
+                continue 2
+            fi
+        done
+        download_urls+=("${candidate_url}")
+    done
+
     log "正在下载最新脚本"
-    if ! getscript_download "${GETSCRIPT_UPDATE_URL}" "${tmp_file}"; then
-        if [[ -z ${GETSCRIPT_UPDATE_MIRROR} || ${GETSCRIPT_UPDATE_MIRROR} == "${GETSCRIPT_UPDATE_URL}" ]] \
-            || ! getscript_download "${GETSCRIPT_UPDATE_MIRROR}" "${tmp_file}"; then
-            rm -f "${tmp_file}"
-            die "下载脚本失败，请检查网络后重试"
+    for candidate_url in "${download_urls[@]}"; do
+        if getscript_download "${candidate_url}" "${tmp_file}"; then
+            downloaded=true
+            break
         fi
+        rm -f "${tmp_file}"
+    done
+    if [[ ${downloaded} != true ]]; then
+        rm -f "${tmp_file}"
+        die "下载脚本失败，请检查网络后重试"
     fi
 
     if [[ ! -s ${tmp_file} ]] \
@@ -628,6 +873,32 @@ Realm 端口转发（规则 / 守护 / 更新）	Realm port forwarding (rules / 
 脚本版本：%s\n	Script version: %s\n
  0) 退出	 0) Exit
 更新脚本（从 GitHub 拉取最新版）	Update script (pull the latest version from GitHub)
+GitHub 代理设置	GitHub proxy settings
+================ GitHub 代理设置 ================	================ GitHub Proxy Settings ================
+  状态：  已开启\n	  Status:  enabled\n
+  状态：  未开启\n	  Status:  disabled\n
+  代理前缀：%s\n	  Proxy prefix:   %s\n
+  代理前缀：未设置\n	  Proxy prefix:   not set\n
+  影响范围：脚本更新、EasyTier 与 Realm 的 GitHub 版本查询和程序下载\n	  Affects: script updates and GitHub version checks/downloads for EasyTier and Realm\n
+ 1) 开启 GitHub 代理	 1) Enable GitHub proxy
+ 2) 关闭 GitHub 代理	 2) Disable GitHub proxy
+ 3) 修改代理前缀	 3) Change proxy prefix
+ 4) 测试代理连接	 4) Test proxy connection
+请选择 [0-4]： 	Select [0-4]: 
+请输入 0-4。\n	Please enter 0-4.\n
+代理前缀（例如 https://gh-proxy.com/）[%s]：	Proxy prefix (e.g. https://gh-proxy.com/) [%s]: 
+代理前缀（例如 https://gh-proxy.com/）：	Proxy prefix (e.g. https://gh-proxy.com/): 
+代理地址不能为空\n	Proxy address cannot be empty\n
+代理地址格式无效，请使用 http:// 或 https:// 开头的地址\n	Invalid proxy address format; use an address starting with http:// or https://\n
+GitHub 代理已开启	GitHub proxy enabled
+GitHub 代理已关闭	GitHub proxy disabled
+代理前缀已更新	Proxy prefix updated
+保存代理配置失败	Failed to save proxy config
+GitHub 代理未开启，请先开启并设置代理前缀	GitHub proxy is not enabled; enable it and set a proxy prefix first
+未找到下载工具（curl 或 wget），无法测试代理	No download tool (curl or wget) found, cannot test the proxy
+正在测试代理连接...	Testing proxy connection...
+代理连接正常	Proxy connection OK
+代理连接失败，请检查代理地址与网络	Proxy connection failed; check the proxy address and network
 \n脚本更新信息：\n	\nScript update info:\n
   脚本位置：%s\n	  Script path:    %s\n
   更新地址：%s\n\n	  Update URL:     %s\n\n
@@ -933,12 +1204,28 @@ ET_WEB_DEFAULT_ENABLED="${EASYTIER_WEB_CONSOLE:-y}"
 et_download_to() {
     local url="$1"
     local output="$2"
+    local proxied=""
+    local candidate=""
+    local -a urls=("${url}")
 
-    if [[ -n ${CURL_BIN} ]]; then
-        "${CURL_BIN}" -fL --retry 3 --connect-timeout 15 -o "${output}" "${url}"
-    else
-        "${WGET_BIN}" -q --timeout=15 --tries=3 -O "${output}" "${url}"
+    proxied="$(getscript_github_url "${url}")"
+    if [[ ${proxied} != "${url}" ]]; then
+        urls=("${proxied}" "${url}")
     fi
+
+    for candidate in "${urls[@]}"; do
+        if [[ -n ${CURL_BIN} ]]; then
+            if "${CURL_BIN}" -fL --retry 3 --connect-timeout 15 -o "${output}" "${candidate}"; then
+                return 0
+            fi
+        else
+            if "${WGET_BIN}" -q --timeout=15 --tries=3 -O "${output}" "${candidate}"; then
+                return 0
+            fi
+        fi
+        rm -f "${output}"
+    done
+    return 1
 }
 
 et_fetch() {
@@ -954,13 +1241,28 @@ et_fetch() {
 et_get_latest_tag() {
     local release_json=""
     local tag=""
+    local api_url=""
+    local proxied_url=""
+    local candidate_url=""
+    local -a api_urls=()
 
     if [[ -n ${EASYTIER_VERSION:-} ]]; then
         tag="${EASYTIER_VERSION}"
-    elif release_json="$(et_fetch "${GITHUB_API_BASE}/repos/${ET_REPO}/releases/latest" 2>/dev/null)"; then
-        tag="$(printf '%s\n' "${release_json}" \
-            | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
-            | head -n 1)"
+    else
+        api_url="${GITHUB_API_BASE}/repos/${ET_REPO}/releases/latest"
+        proxied_url="$(getscript_github_url "${api_url}")"
+        if [[ ${proxied_url} != "${api_url}" ]]; then
+            api_urls=("${proxied_url}" "${api_url}")
+        else
+            api_urls=("${api_url}")
+        fi
+        for candidate_url in "${api_urls[@]}"; do
+            release_json="$(et_fetch "${candidate_url}" 2>/dev/null || true)"
+            tag="$(printf '%s\n' "${release_json}" \
+                | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' \
+                | head -n 1)"
+            [[ -n ${tag} ]] && break
+        done
     fi
 
     if [[ -z ${tag} && -n ${CURL_BIN} ]]; then
@@ -3025,24 +3327,64 @@ rl_check_dependencies() {
 rl_download_file() {
     local url="$1"
     local output="$2"
+    local proxied=""
+    local candidate=""
+    local -a urls=("${url}")
 
-    if rl_command_exists curl; then
-        curl -fsSL --connect-timeout 15 --retry 3 "${url}" -o "${output}"
-    elif rl_command_exists wget; then
-        wget -q --timeout=15 --tries=3 -O "${output}" "${url}"
-    else
-        rl_err "未找到 curl 或 wget，无法下载 Realm"
-        return 1
+    proxied="$(getscript_github_url "${url}")"
+    if [[ ${proxied} != "${url}" ]]; then
+        urls=("${proxied}" "${url}")
     fi
+
+    for candidate in "${urls[@]}"; do
+        if rl_command_exists curl; then
+            if curl -fsSL --connect-timeout 15 --retry 3 "${candidate}" -o "${output}"; then
+                return 0
+            fi
+        elif rl_command_exists wget; then
+            if wget -q --timeout=15 --tries=3 -O "${output}" "${candidate}"; then
+                return 0
+            fi
+        else
+            rl_err "未找到 curl 或 wget，无法下载 Realm"
+            return 1
+        fi
+        rm -f "${output}"
+    done
+    return 1
 }
 
 rl_get_latest_version() {
     local tag=""
+    local api_url=""
+    local proxied_url=""
+    local candidate_url=""
+    local -a api_urls=()
+
+    api_url="${RL_GITHUB_API}"
+    proxied_url="$(getscript_github_url "${api_url}")"
+    if [[ ${proxied_url} != "${api_url}" ]]; then
+        api_urls=("${proxied_url}" "${api_url}")
+    else
+        api_urls=("${api_url}")
+    fi
 
     if rl_command_exists curl; then
-        tag="$(curl -fsSL --connect-timeout 10 "${RL_GITHUB_API}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+        for candidate_url in "${api_urls[@]}"; do
+            tag="$(curl -fsSL --connect-timeout 10 "${candidate_url}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+            if [[ ${tag:-} =~ ^v[0-9] ]]; then
+                break
+            fi
+            tag=""
+        done
     elif rl_command_exists wget; then
-        tag="$(wget -qO- --timeout=10 "${RL_GITHUB_API}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+        for candidate_url in "${api_urls[@]}"; do
+            tag="$(wget -qO- --timeout=10 "${candidate_url}" 2>/dev/null | sed -nE 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n1)"
+            if [[ ${tag:-} =~ ^v[0-9] ]]; then
+                break
+            fi
+            tag=""
+        done
     fi
 
     [[ ${tag:-} =~ ^v[0-9] ]] || tag=""
@@ -4764,8 +5106,10 @@ main_menu() {
     local choice=""
     local index=0
     local update_choice=0
+    local proxy_choice=0
 
     update_choice=$(( ${#MODULE_IDS[@]} + 1 ))
+    proxy_choice=$(( update_choice + 1 ))
 
     while true; do
         printf '\n%s\n' "================ 安装管理程序 ================"
@@ -4774,10 +5118,11 @@ main_menu() {
             printf ' %d) %s\n' "$((index + 1))" "${MODULE_LABELS[index]}"
         done
         printf ' %d) %s\n' "${update_choice}" "更新脚本（从 GitHub 拉取最新版）"
+        printf ' %d) %s\n' "${proxy_choice}" "GitHub 代理设置"
         printf '%s\n' " 0) 退出"
         printf '%s\n' "=============================================="
 
-        IFS= read -r -p "请选择操作 [0-${update_choice}]：" choice || die "读取输入失败"
+        IFS= read -r -p "请选择操作 [0-${proxy_choice}]：" choice || die "读取输入失败"
 
         if [[ ${choice} == "0" ]]; then
             log "已退出安装管理程序"
@@ -4789,16 +5134,22 @@ main_menu() {
             continue
         fi
 
+        if [[ ${choice} == "${proxy_choice}" ]]; then
+            getscript_proxy_menu
+            continue
+        fi
+
         if [[ ${choice} =~ ^[0-9]+$ ]] \
             && ((10#${choice} >= 1 && 10#${choice} <= ${#MODULE_IDS[@]})); then
             index=$((10#${choice} - 1))
             "${MODULE_ENTRIES[index]}"
         else
-            printf '请输入 0 或 1-%d。\n' "${update_choice}" >&2
+            printf '请输入 0 或 1-%d。\n' "${proxy_choice}" >&2
         fi
     done
 }
 
+getscript_load_config
 i18n_init
 parse_args "$@"
 require_root
